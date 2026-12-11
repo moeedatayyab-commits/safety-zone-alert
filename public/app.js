@@ -43,6 +43,7 @@
   const violationCountEl = document.getElementById("violation-count");
   const zoneStatusEl = document.getElementById("zone-status");
   const zoneHintEl = document.getElementById("zone-hint");
+  const debugLineEl = document.getElementById("debug-line");
   const eventListEl = document.getElementById("event-list");
   const emptyLogEl = document.getElementById("empty-log");
 
@@ -67,6 +68,10 @@
   let audioCtx = null;
   let events = [];
   let violationTotal = 0;
+  let lastPeopleCount = 0;
+  let lastInZoneCount = 0;
+  let lastAlertFlag = false;
+  let lastApiMs = 0;
 
   // ---- LocalStorage helpers (wrapped in try/catch for privacy modes / quota) ----
 
@@ -103,18 +108,18 @@
   // ---- Web Audio alarm (unlocked by user clicking "Start system") ----
 
   function unlockAudio() {
-    const AudioContextClass = window.AudioContext || window.webkitAudioContext;
-    if (!AudioContextClass) return;
-
-    if (!audioCtx) {
-      audioCtx = new AudioContextClass();
-    }
-    if (audioCtx.state === "suspended") {
-      audioCtx.resume().catch(() => {});
-    }
-
-    // Play a silent 1-sample buffer so mobile browsers unlock audio output
     try {
+      const AudioContextClass = window.AudioContext || window.webkitAudioContext;
+      if (!AudioContextClass) return;
+
+      if (!audioCtx) {
+        audioCtx = new AudioContextClass();
+      }
+      if (audioCtx.state === "suspended") {
+        audioCtx.resume().catch(() => {});
+      }
+
+      // Play a silent 1-sample buffer so mobile browsers unlock audio output
       const buffer = audioCtx.createBuffer(1, 1, 22050);
       const source = audioCtx.createBufferSource();
       source.buffer = buffer;
@@ -167,6 +172,11 @@
     video.srcObject = null;
     video.removeAttribute("src");
     video.load();
+    viewport.classList.remove("has-video");
+    lastPeopleCount = 0;
+    lastInZoneCount = 0;
+    lastAlertFlag = false;
+    updateDebugLine();
   }
 
   async function startCamera() {
@@ -193,8 +203,10 @@
       video.srcObject = currentStream;
       video.loop = false;
       await video.play();
+      viewport.classList.add("has-video");
       placeholder.classList.add("hidden");
       syncOverlaySize();
+      ensureDetectionLoop();
     } catch (err) {
       console.error("Camera error:", err);
       placeholder.classList.remove("hidden");
@@ -228,11 +240,13 @@
     video.loop = true;
     video.muted = true;
     video.playsInline = true;
+    viewport.classList.add("has-video");
     placeholder.classList.add("hidden");
 
     video.play().catch((err) => {
       console.warn("Video play failed:", err);
     });
+    ensureDetectionLoop();
     // Allow re-uploading the same file later if desired
     event.target.value = "";
   }
@@ -240,9 +254,17 @@
   // ---- Overlay canvas sizing and drawing ----
 
   function syncOverlaySize() {
-    const width = video.clientWidth || viewport.clientWidth;
-    const height = video.clientHeight || viewport.clientHeight;
+    const videoRect = video.getBoundingClientRect();
+    const viewportRect = viewport.getBoundingClientRect();
+    const width = Math.round(videoRect.width) || video.clientWidth || viewport.clientWidth;
+    const height = Math.round(videoRect.height) || video.clientHeight || viewport.clientHeight;
     if (width > 0 && height > 0) {
+      if (videoRect.width > 0 && videoRect.height > 0 && viewportRect.width > 0) {
+        overlay.style.left = `${videoRect.left - viewportRect.left}px`;
+        overlay.style.top = `${videoRect.top - viewportRect.top}px`;
+        overlay.style.width = `${videoRect.width}px`;
+        overlay.style.height = `${videoRect.height}px`;
+      }
       if (overlay.width !== width || overlay.height !== height) {
         overlay.width = width;
         overlay.height = height;
@@ -333,6 +355,7 @@
   // ---- Zone drawing controls ----
 
   function handleCanvasPointerDown(event) {
+    if (event.isPrimary === false) return;
     event.preventDefault();
 
     if (video.videoWidth === 0 || video.videoHeight === 0) {
@@ -345,11 +368,19 @@
       return;
     }
 
-    const rect = overlay.getBoundingClientRect();
-    if (rect.width === 0 || rect.height === 0) return;
+    syncOverlaySize();
+    const canvasRect = overlay.getBoundingClientRect();
+    const videoRect = video.getBoundingClientRect();
+    const refRect =
+      videoRect.width > 0 && videoRect.height > 0 ? videoRect : canvasRect;
+    if (refRect.width === 0 || refRect.height === 0) return;
 
-    const x = Math.max(0, Math.min(1, (event.clientX - rect.left) / rect.width));
-    const y = Math.max(0, Math.min(1, (event.clientY - rect.top) / rect.height));
+    const x = Number(
+      Math.max(0, Math.min(1, (event.clientX - refRect.left) / refRect.width)).toFixed(4)
+    );
+    const y = Number(
+      Math.max(0, Math.min(1, (event.clientY - refRect.top) / refRect.height)).toFixed(4)
+    );
 
     zonePoints.push({ x, y });
     updateZoneUI();
@@ -364,15 +395,32 @@
     zoneClosed = true;
     updateZoneUI();
     drawOverlay();
+    ensureDetectionLoop();
+    runDetectionTick();
   }
 
   function clearZone() {
     zonePoints = [];
     zoneClosed = false;
     latestAlert = false;
+    lastInZoneCount = 0;
+    lastAlertFlag = false;
     updateStatusUI(false);
     updateZoneUI();
     drawOverlay();
+  }
+
+  function updateDebugLine() {
+    if (!debugLineEl) return;
+    const zoneState = zoneClosed ? "closed" : "open";
+    const systemState = systemRunning ? "on" : "off";
+    debugLineEl.textContent =
+      `Zone: ${zoneState} (${zonePoints.length} points) | ` +
+      `System: ${systemState} | ` +
+      `People: ${lastPeopleCount} | ` +
+      `In zone: ${lastInZoneCount} | ` +
+      `Last alert flag: ${lastAlertFlag} | ` +
+      `Last API ms: ${lastApiMs}`;
   }
 
   function updateZoneUI() {
@@ -392,9 +440,16 @@
       zoneStatusEl.classList.remove("zone-active");
       zoneHintEl.textContent = "Tap on video to mark zone points.";
     }
+    updateDebugLine();
   }
 
   // ---- Detection loop ----
+
+  function ensureDetectionLoop() {
+    if (!detectTimer) {
+      detectTimer = setInterval(runDetectionTick, DETECT_INTERVAL_MS);
+    }
+  }
 
   function toggleSystem() {
     if (systemRunning) {
@@ -412,10 +467,9 @@
     systemRunning = true;
     btnStartSystem.textContent = "Stop system";
     btnStartSystem.classList.add("is-active");
+    updateDebugLine();
 
-    if (!detectTimer) {
-      detectTimer = setInterval(runDetectionTick, DETECT_INTERVAL_MS);
-    }
+    ensureDetectionLoop();
     runDetectionTick();
   }
 
@@ -423,23 +477,19 @@
     systemRunning = false;
     btnStartSystem.textContent = "Start system";
     btnStartSystem.classList.remove("is-active");
-
-    if (detectTimer) {
-      clearInterval(detectTimer);
-      detectTimer = null;
-    }
-    latestAlert = false;
-    updateStatusUI(false);
+    updateDebugLine();
   }
 
   async function runDetectionTick() {
-    if (!systemRunning || requestInFlight) return;
+    const hasClosedZone = zoneClosed && zonePoints.length >= 3;
+    if ((!hasClosedZone && !systemRunning) || requestInFlight) return;
     if (video.readyState < 2 || video.videoWidth === 0 || video.videoHeight === 0) {
       return;
     }
     if (video.paused || video.ended) return;
 
     requestInFlight = true;
+    const apiStart = performance.now();
 
     try {
       const targetWidth = Math.min(MAX_FRAME_WIDTH, video.videoWidth);
@@ -459,7 +509,7 @@
 
       const formData = new FormData();
       formData.append("file", blob, "frame.jpg");
-      const activeZone = zoneClosed && zonePoints.length >= 3 ? zonePoints : [];
+      const activeZone = hasClosedZone ? zonePoints : [];
       formData.append("zone", JSON.stringify(activeZone));
       formData.append("confidence", inputConfidence.value);
 
@@ -468,8 +518,11 @@
         body: formData,
       });
 
+      lastApiMs = Math.round(performance.now() - apiStart);
+
       if (!response.ok) {
         console.warn("Detection request failed:", response.status);
+        updateDebugLine();
         return;
       }
 
@@ -477,13 +530,23 @@
       latestBoxes = Array.isArray(data.boxes) ? data.boxes : [];
       latestAlert = Boolean(data.alert);
 
+      const inZoneFromBoxes = latestBoxes.filter((b) => Boolean(b.in_zone)).length;
+      lastPeopleCount =
+        typeof data.person_count === "number" ? data.person_count : latestBoxes.length;
+      lastInZoneCount =
+        typeof data.violation_count === "number" ? data.violation_count : inZoneFromBoxes;
+      lastAlertFlag = latestAlert;
+
       drawOverlay();
       updateStatusUI(latestAlert);
+      updateDebugLine();
 
       if (latestAlert) {
-        handleViolationAlert(data.violation_count || 1);
+        handleViolationAlert(lastInZoneCount || 1);
       }
     } catch (err) {
+      lastApiMs = Math.round(performance.now() - apiStart);
+      updateDebugLine();
       console.warn("Detection error:", err);
     } finally {
       requestInFlight = false;
@@ -527,19 +590,20 @@
     }
     lastAlertTimestamp = now;
 
-    // Audio and tactile alerts
-    playAlarmBeep();
-    if (typeof navigator.vibrate === "function") {
-      navigator.vibrate([200, 100, 200]);
-    }
-
-    // Record snapshot event
+    // Record snapshot event and increment counter first, independent of audio/vibrate
     const timestampIso = new Date(now).toISOString();
     const timeLabel = new Date(now).toLocaleTimeString([], {
       hour: "2-digit",
       minute: "2-digit",
       second: "2-digit",
     });
+
+    let thumbnail = "";
+    try {
+      thumbnail = captureThumbnailDataUrl();
+    } catch (err) {
+      console.warn("Snapshot capture failed:", err);
+    }
 
     const entry = {
       id: `${now}`,
@@ -550,13 +614,30 @@
         inZoneCount === 1
           ? "1 person entered danger zone"
           : `${inZoneCount} people entered danger zone`,
-      thumbnail: captureThumbnailDataUrl(),
+      thumbnail,
     };
 
     violationTotal += 1;
     events = [entry, ...events].slice(0, MAX_EVENTS);
     saveEvents(events);
     renderEvents();
+
+    // Audio and tactile alerts in separate try/catch blocks
+    if (systemRunning) {
+      try {
+        playAlarmBeep();
+      } catch (err) {
+        console.warn("Alarm audio failed:", err);
+      }
+    }
+
+    try {
+      if (typeof navigator.vibrate === "function") {
+        navigator.vibrate([200, 100, 200]);
+      }
+    } catch (err) {
+      console.warn("Vibration failed:", err);
+    }
   }
 
   // ---- Event log rendering, clear, and CSV export ----
@@ -658,8 +739,10 @@
 
   overlay.addEventListener("pointerdown", handleCanvasPointerDown);
   video.addEventListener("loadedmetadata", syncOverlaySize);
+  video.addEventListener("playing", syncOverlaySize);
   video.addEventListener("resize", syncOverlaySize);
   window.addEventListener("resize", syncOverlaySize);
+  window.addEventListener("orientationchange", syncOverlaySize);
 
   if (typeof ResizeObserver === "function") {
     const observer = new ResizeObserver(syncOverlaySize);
@@ -671,5 +754,6 @@
   violationTotal = events.length;
   updateZoneUI();
   updateStatusUI(false);
+  updateDebugLine();
   renderEvents();
 })();
