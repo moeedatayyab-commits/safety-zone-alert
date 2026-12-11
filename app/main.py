@@ -1,0 +1,295 @@
+"""
+Safety Zone Alert System - FastAPI Backend
+
+Detects people in incoming JPEG frames using YOLOv8n (ONNX Runtime)
+and checks whether each person's bottom-center foot point lies inside
+a user-defined danger zone polygon using OpenCV's pointPolygonTest.
+"""
+
+import json
+from pathlib import Path
+from typing import Any
+
+import cv2
+import numpy as np
+import onnxruntime as ort
+from fastapi import FastAPI, File, Form, HTTPException, UploadFile
+from fastapi.staticfiles import StaticFiles
+
+# Paths relative to the project root so the app works both locally and on Vercel
+BASE_DIR = Path(__file__).resolve().parent.parent
+MODEL_PATH = BASE_DIR / "models" / "yolov8n.onnx"
+PUBLIC_DIR = BASE_DIR / "public"
+
+# YOLOv8n input size and detection thresholds
+INPUT_SIZE = 640
+PERSON_CLASS_ID = 0
+CONF_THRESHOLD = 0.8
+NMS_IOU_THRESHOLD = 0.45
+MIN_BOX_HEIGHT_RATIO = 0.25
+MIN_BOX_WIDTH_RATIO = 0.08
+
+app = FastAPI(title="Safety Zone Alert System")
+
+# Module-level ONNX Runtime session cache (reused across warm requests)
+_ort_session: ort.InferenceSession | None = None
+
+
+def get_session() -> ort.InferenceSession:
+    """Load and cache the ONNX Runtime inference session for YOLOv8n."""
+    global _ort_session
+    if _ort_session is None:
+        if not MODEL_PATH.is_file():
+            raise RuntimeError(f"ONNX model not found at {MODEL_PATH}")
+        _ort_session = ort.InferenceSession(
+            str(MODEL_PATH),
+            providers=["CPUExecutionProvider"],
+        )
+    return _ort_session
+
+
+def letterbox(
+    image: np.ndarray,
+    new_size: int = INPUT_SIZE,
+) -> tuple[np.ndarray, float, tuple[float, float]]:
+    """
+    Resize an image while preserving aspect ratio and pad to a square (640x640).
+    Returns: (padded_image, scale_ratio, (pad_x, pad_y))
+    """
+    orig_h, orig_w = image.shape[:2]
+    ratio = min(new_size / orig_h, new_size / orig_w)
+
+    resized_w = int(round(orig_w * ratio))
+    resized_h = int(round(orig_h * ratio))
+
+    if (orig_w, orig_h) != (resized_w, resized_h):
+        resized = cv2.resize(
+            image, (resized_w, resized_h), interpolation=cv2.INTER_LINEAR
+        )
+    else:
+        resized = image
+
+    pad_w = (new_size - resized_w) / 2.0
+    pad_h = (new_size - resized_h) / 2.0
+
+    top = int(round(pad_h - 0.1))
+    bottom = int(round(pad_h + 0.1))
+    left = int(round(pad_w - 0.1))
+    right = int(round(pad_w + 0.1))
+
+    padded = cv2.copyMakeBorder(
+        resized,
+        top,
+        bottom,
+        left,
+        right,
+        cv2.BORDER_CONSTANT,
+        value=(114, 114, 114),
+    )
+    return padded, ratio, (pad_w, pad_h)
+
+
+def preprocess(image_bgr: np.ndarray) -> tuple[np.ndarray, float, tuple[float, float]]:
+    """
+    Convert a BGR OpenCV image into a normalized (1, 3, 640, 640) float32 tensor.
+    """
+    padded, ratio, pads = letterbox(image_bgr, INPUT_SIZE)
+    image_rgb = cv2.cvtColor(padded, cv2.COLOR_BGR2RGB)
+    tensor = image_rgb.astype(np.float32) / 255.0
+    tensor = np.transpose(tensor, (2, 0, 1))  # HWC -> CHW
+    tensor = np.expand_dims(tensor, axis=0)   # CHW -> NCHW
+    return tensor, ratio, pads
+
+
+def detect_persons(
+    image_bgr: np.ndarray,
+    conf_threshold: float = CONF_THRESHOLD,
+) -> list[tuple[float, float, float, float, float]]:
+    """
+    Run YOLOv8n ONNX inference on a BGR image and return person boxes after NMS.
+    Each item in the returned list is (x1, y1, x2, y2, confidence) in pixel coords.
+    """
+    orig_h, orig_w = image_bgr.shape[:2]
+    input_tensor, ratio, (pad_w, pad_h) = preprocess(image_bgr)
+
+    session = get_session()
+    input_name = session.get_inputs()[0].name
+    outputs = session.run(None, {input_name: input_tensor})
+
+    # YOLOv8 output has shape (1, 84, 8400): 4 box values + 80 COCO class scores
+    predictions = np.squeeze(outputs[0], axis=0).T  # -> (8400, 84)
+
+    # Extract only the "person" class score (class index 0 -> column 4)
+    person_scores = predictions[:, 4 + PERSON_CLASS_ID]
+    mask = person_scores > conf_threshold
+
+    if not np.any(mask):
+        return []
+
+    filtered_preds = predictions[mask]
+    filtered_scores = person_scores[mask]
+
+    # Convert center-format (cx, cy, w, h) in 640x640 space to original image space
+    boxes_xywh: list[list[float]] = []
+    boxes_xyxy: list[tuple[float, float, float, float]] = []
+    scores: list[float] = []
+
+    for row, score in zip(filtered_preds, filtered_scores):
+        cx, cy, w, h = float(row[0]), float(row[1]), float(row[2]), float(row[3])
+
+        x1 = (cx - w / 2.0 - pad_w) / ratio
+        y1 = (cy - h / 2.0 - pad_h) / ratio
+        x2 = (cx + w / 2.0 - pad_w) / ratio
+        y2 = (cy + h / 2.0 - pad_h) / ratio
+
+        # Clamp coordinates to valid image bounds
+        x1 = max(0.0, min(float(orig_w), x1))
+        y1 = max(0.0, min(float(orig_h), y1))
+        x2 = max(0.0, min(float(orig_w), x2))
+        y2 = max(0.0, min(float(orig_h), y2))
+
+        if x2 <= x1 or y2 <= y1:
+            continue
+
+        # Ignore tiny detections (e.g. distant reflections or partial noise)
+        box_w = x2 - x1
+        box_h = y2 - y1
+        if box_h < orig_h * MIN_BOX_HEIGHT_RATIO or box_w < orig_w * MIN_BOX_WIDTH_RATIO:
+            continue
+
+        boxes_xywh.append([x1, y1, box_w, box_h])
+        boxes_xyxy.append((x1, y1, x2, y2))
+        scores.append(float(score))
+
+    if not boxes_xywh:
+        return []
+
+    # Apply Non-Maximum Suppression to remove overlapping duplicate boxes
+    indices = cv2.dnn.NMSBoxes(
+        boxes_xywh, scores, conf_threshold, NMS_IOU_THRESHOLD
+    )
+    if len(indices) == 0:
+        return []
+
+    results: list[tuple[float, float, float, float, float]] = []
+    for idx in np.array(indices).flatten():
+        x1, y1, x2, y2 = boxes_xyxy[int(idx)]
+        results.append((x1, y1, x2, y2, scores[int(idx)]))
+    return results
+
+
+def parse_zone_polygon(
+    zone_raw: str, width: int, height: int
+) -> np.ndarray | None:
+    """
+    Parse a JSON array of normalized (0-1) polygon points into pixel coordinates
+    formatted for cv2.pointPolygonTest. Returns None if fewer than 3 points.
+    """
+    try:
+        data = json.loads(zone_raw) if zone_raw.strip() else []
+    except json.JSONDecodeError as exc:
+        raise HTTPException(status_code=400, detail="Invalid zone JSON") from exc
+
+    if not isinstance(data, list):
+        raise HTTPException(status_code=400, detail="Zone must be a JSON array")
+
+    if len(data) < 3:
+        return None
+
+    points_px: list[list[float]] = []
+    for pt in data:
+        if isinstance(pt, dict) and "x" in pt and "y" in pt:
+            nx, ny = float(pt["x"]), float(pt["y"])
+        elif isinstance(pt, (list, tuple)) and len(pt) >= 2:
+            nx, ny = float(pt[0]), float(pt[1])
+        else:
+            raise HTTPException(status_code=400, detail="Invalid point in zone")
+
+        points_px.append([nx * width, ny * height])
+
+    return np.array(points_px, dtype=np.float32).reshape((-1, 1, 2))
+
+
+@app.get("/api/health")
+def health() -> dict[str, str]:
+    """Simple health check endpoint."""
+    return {"status": "ok"}
+
+
+@app.post("/api/detect")
+async def detect(
+    file: UploadFile = File(...),
+    zone: str = Form("[]"),
+    confidence: float = Form(CONF_THRESHOLD),
+) -> dict[str, Any]:
+    """
+    Detect people in an uploaded JPEG frame and test whether their bottom-center
+    point falls inside the normalized danger zone polygon.
+    """
+    if not (0.0 < confidence <= 1.0):
+        raise HTTPException(
+            status_code=400, detail="Confidence must be between 0 and 1"
+        )
+
+    image_bytes = await file.read()
+    if not image_bytes:
+        raise HTTPException(status_code=400, detail="Empty image upload")
+
+    np_buffer = np.frombuffer(image_bytes, dtype=np.uint8)
+    frame_bgr = cv2.imdecode(np_buffer, cv2.IMREAD_COLOR)
+    if frame_bgr is None:
+        raise HTTPException(status_code=400, detail="Could not decode image")
+
+    orig_h, orig_w = frame_bgr.shape[:2]
+    polygon_px = parse_zone_polygon(zone, orig_w, orig_h)
+
+    raw_boxes = detect_persons(frame_bgr, conf_threshold=confidence)
+
+    boxes_out: list[dict[str, Any]] = []
+    alert = False
+
+    for x1, y1, x2, y2, conf in raw_boxes:
+        # Bottom-center point approximates where the person is standing
+        bottom_x = (x1 + x2) / 2.0
+        bottom_y = y2
+
+        in_zone = False
+        if polygon_px is not None:
+            # Returns >= 0 when inside or on the boundary of the polygon
+            in_zone = (
+                cv2.pointPolygonTest(
+                    polygon_px, (float(bottom_x), float(bottom_y)), False
+                )
+                >= 0
+            )
+
+        if in_zone:
+            alert = True
+
+        boxes_out.append(
+            {
+                "x1": round(x1 / orig_w, 4),
+                "y1": round(y1 / orig_h, 4),
+                "x2": round(x2 / orig_w, 4),
+                "y2": round(y2 / orig_h, 4),
+                "confidence": round(conf, 3),
+                "bottom_center": [
+                    round(bottom_x / orig_w, 4),
+                    round(bottom_y / orig_h, 4),
+                ],
+                "in_zone": in_zone,
+            }
+        )
+
+    return {
+        "boxes": boxes_out,
+        "alert": alert,
+        "person_count": len(boxes_out),
+        "violation_count": sum(1 for b in boxes_out if b["in_zone"]),
+    }
+
+
+# Serve static frontend files locally when running uvicorn;
+# on Vercel, public/ is served directly from the CDN.
+if PUBLIC_DIR.is_dir():
+    app.mount("/", StaticFiles(directory=str(PUBLIC_DIR), html=True), name="public")

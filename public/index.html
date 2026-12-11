@@ -1,0 +1,76 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Safety Zone Alert System</title>
+  <link rel="stylesheet" href="/style.css">
+</head>
+<body>
+  <header class="page-header">
+    <h1>Safety Zone Alert System</h1>
+  </header>
+
+  <main class="layout">
+    <section class="monitor-column" aria-label="Video monitor">
+      <div class="controls-bar">
+        <button type="button" id="btn-start-system">Start system</button>
+        <button type="button" id="btn-start-camera">Start camera</button>
+        <button type="button" id="btn-switch-camera">Switch camera</button>
+        <button type="button" id="btn-upload-video">Upload video</button>
+        <input type="file" id="input-video-file" accept="video/*" hidden>
+      </div>
+
+      <div class="controls-bar controls-zone">
+        <button type="button" id="btn-close-zone">Close zone</button>
+        <button type="button" id="btn-clear-zone">Clear zone</button>
+        <span class="hint-text" id="zone-hint">Tap on video to mark zone points.</span>
+      </div>
+
+      <div class="controls-bar controls-confidence">
+        <label class="slider-label" for="input-confidence">
+          Detection confidence: <span id="confidence-value">0.80</span>
+        </label>
+        <input type="range" id="input-confidence" min="0.5" max="0.95" step="0.05" value="0.8">
+      </div>
+
+      <div class="viewport" id="viewport">
+        <video id="video" playsinline webkit-playsinline muted autoplay></video>
+        <canvas id="overlay"></canvas>
+        <div class="viewport-placeholder" id="viewport-placeholder">No video source active</div>
+      </div>
+
+      <div class="status-strip" aria-live="polite">
+        <div class="metric">
+          <span class="metric-label">Status</span>
+          <span class="metric-value status-safe" id="status-value">SAFE</span>
+        </div>
+        <div class="metric">
+          <span class="metric-label">Violations</span>
+          <span class="metric-value" id="violation-count">0</span>
+        </div>
+        <div class="metric">
+          <span class="metric-label">Zone</span>
+          <span class="metric-value" id="zone-status">Not set</span>
+        </div>
+      </div>
+    </section>
+
+    <section class="log-column" aria-label="Event log">
+      <div class="log-header">
+        <h2>Last events</h2>
+        <div class="log-actions">
+          <button type="button" id="btn-download-csv">Download CSV</button>
+          <button type="button" id="btn-clear-log">Clear log</button>
+        </div>
+      </div>
+
+      <div class="event-list" id="event-list">
+        <p class="empty-log" id="empty-log">No violations recorded.</p>
+      </div>
+    </section>
+  </main>
+
+  <script src="/app.js"></script>
+</body>
+</html>
