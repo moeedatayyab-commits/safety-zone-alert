@@ -10,9 +10,10 @@
   "use strict";
 
   // Configuration constants
-  const DETECT_INTERVAL_MS = 333; // ~3 frames per second
+  const DETECT_INTERVAL_MS = 333; // Target interval between requests (~3 FPS max)
   const ALERT_COOLDOWN_MS = 5000; // 5 seconds between logged alerts and alarms
-  const MAX_FRAME_WIDTH = 640;    // Downscale frame width sent to backend
+  const MAX_FRAME_WIDTH = 480;    // Downscale frame width sent to backend
+  const JPEG_QUALITY = 0.6;       // JPEG compression quality for /api/detect frames
   const MAX_EVENTS = 30;          // Maximum events stored in localStorage
   const STORAGE_KEY = "safetyzone_events_v1";
 
@@ -445,9 +446,17 @@
 
   // ---- Detection loop ----
 
+  function scheduleNextTick(delayMs = DETECT_INTERVAL_MS) {
+    if (detectTimer) {
+      clearTimeout(detectTimer);
+      detectTimer = null;
+    }
+    detectTimer = setTimeout(runDetectionTick, delayMs);
+  }
+
   function ensureDetectionLoop() {
-    if (!detectTimer) {
-      detectTimer = setInterval(runDetectionTick, DETECT_INTERVAL_MS);
+    if (!detectTimer && !requestInFlight) {
+      scheduleNextTick(0);
     }
   }
 
@@ -470,7 +479,6 @@
     updateDebugLine();
 
     ensureDetectionLoop();
-    runDetectionTick();
   }
 
   function stopSystem() {
@@ -481,12 +489,25 @@
   }
 
   async function runDetectionTick() {
+    if (detectTimer) {
+      clearTimeout(detectTimer);
+      detectTimer = null;
+    }
+    if (requestInFlight) return;
+
     const hasClosedZone = zoneClosed && zonePoints.length >= 3;
-    if ((!hasClosedZone && !systemRunning) || requestInFlight) return;
-    if (video.readyState < 2 || video.videoWidth === 0 || video.videoHeight === 0) {
+    if (!hasClosedZone && !systemRunning) {
+      scheduleNextTick(DETECT_INTERVAL_MS);
       return;
     }
-    if (video.paused || video.ended) return;
+    if (video.readyState < 2 || video.videoWidth === 0 || video.videoHeight === 0) {
+      scheduleNextTick(DETECT_INTERVAL_MS);
+      return;
+    }
+    if (video.paused || video.ended) {
+      scheduleNextTick(DETECT_INTERVAL_MS);
+      return;
+    }
 
     requestInFlight = true;
     const apiStart = performance.now();
@@ -503,7 +524,7 @@
       captureCtx.drawImage(video, 0, 0, targetWidth, targetHeight);
 
       const blob = await new Promise((resolve) =>
-        captureCanvas.toBlob(resolve, "image/jpeg", 0.75)
+        captureCanvas.toBlob(resolve, "image/jpeg", JPEG_QUALITY)
       );
       if (!blob) return;
 
@@ -550,6 +571,8 @@
       console.warn("Detection error:", err);
     } finally {
       requestInFlight = false;
+      const elapsed = performance.now() - apiStart;
+      scheduleNextTick(Math.max(0, DETECT_INTERVAL_MS - elapsed));
     }
   }
 
