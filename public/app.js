@@ -12,10 +12,15 @@
   // Configuration constants
   const DETECT_INTERVAL_MS = 333; // Target interval between requests (~3 FPS max)
   const ALERT_COOLDOWN_MS = 5000; // 5 seconds between logged alerts and alarms
+  const API_TIMEOUT_MS = 5000;    // Abort /api/detect if no response within 5s
+  const MAX_MISS_FRAMES = 2;      // Keep boxes/presence for up to 2 missed responses
+  const NO_PERSON_HINT_MS = 5000; // Show camera framing hint after 5s with 0 people
   const MAX_FRAME_WIDTH = 480;    // Downscale frame width sent to backend
   const JPEG_QUALITY = 0.6;       // JPEG compression quality for /api/detect frames
+  const DEFAULT_LIVE_CONFIDENCE = 0.5;
   const MAX_EVENTS = 30;          // Maximum events stored in localStorage
   const STORAGE_KEY = "safetyzone_events_v1";
+  const CONF_STORAGE_KEY = "safetyzone_confidence_v1";
 
   // Colors matching the CSS palette
   const COLOR_ALERT = "#c0392b";
@@ -44,6 +49,8 @@
   const violationCountEl = document.getElementById("violation-count");
   const zoneStatusEl = document.getElementById("zone-status");
   const zoneHintEl = document.getElementById("zone-hint");
+  const cameraHintEl = document.getElementById("camera-hint");
+  const serverHintEl = document.getElementById("server-hint");
   const debugLineEl = document.getElementById("debug-line");
   const eventListEl = document.getElementById("event-list");
   const emptyLogEl = document.getElementById("empty-log");
@@ -73,6 +80,12 @@
   let lastInZoneCount = 0;
   let lastAlertFlag = false;
   let lastApiMs = 0;
+  let cameraActive = false;
+  let consecutiveMisses = 0;
+  let lastValidBoxes = [];
+  let lastValidAlert = false;
+  let wasInZone = false;
+  let zeroPeopleSince = null;
 
   // ---- LocalStorage helpers (wrapped in try/catch for privacy modes / quota) ----
 
@@ -103,6 +116,27 @@
       localStorage.setItem(STORAGE_KEY, "[]");
     } catch (err) {
       console.warn("Could not write events to localStorage:", err);
+    }
+  }
+
+  function loadConfidence() {
+    try {
+      const raw = localStorage.getItem(CONF_STORAGE_KEY);
+      if (raw === null) return null;
+      const num = Number(raw);
+      if (!Number.isFinite(num) || num < 0.5 || num > 0.95) return null;
+      return num;
+    } catch (err) {
+      console.warn("Could not read confidence from localStorage:", err);
+      return null;
+    }
+  }
+
+  function saveConfidence(value) {
+    try {
+      localStorage.setItem(CONF_STORAGE_KEY, String(value));
+    } catch (err) {
+      console.warn("Could not write confidence to localStorage:", err);
     }
   }
 
@@ -162,6 +196,7 @@
   // ---- Video source management ----
 
   function stopCurrentSource() {
+    cameraActive = false;
     if (currentStream) {
       currentStream.getTracks().forEach((track) => track.stop());
       currentStream = null;
@@ -174,10 +209,75 @@
     video.removeAttribute("src");
     video.load();
     viewport.classList.remove("has-video");
+    resetDetectionState();
+    updateDebugLine();
+  }
+
+  function resetDetectionState() {
+    latestBoxes = [];
+    latestAlert = false;
+    consecutiveMisses = 0;
+    lastValidBoxes = [];
+    lastValidAlert = false;
+    wasInZone = false;
+    zeroPeopleSince = null;
     lastPeopleCount = 0;
     lastInZoneCount = 0;
     lastAlertFlag = false;
-    updateDebugLine();
+    updateNoPersonHint();
+    setServerHint("");
+  }
+
+  function setServerHint(message) {
+    if (!serverHintEl) return;
+    if (message) {
+      serverHintEl.textContent = message;
+      serverHintEl.hidden = false;
+    } else {
+      serverHintEl.textContent = "";
+      serverHintEl.hidden = true;
+    }
+  }
+
+  function updateNoPersonHint() {
+    if (!cameraHintEl) return;
+    if (!cameraActive || latestBoxes.length > 0) {
+      zeroPeopleSince = null;
+      cameraHintEl.hidden = true;
+      cameraHintEl.textContent = "";
+      return;
+    }
+    const now = Date.now();
+    if (zeroPeopleSince === null) {
+      zeroPeopleSince = now;
+    }
+    if (now - zeroPeopleSince >= NO_PERSON_HINT_MS) {
+      cameraHintEl.textContent =
+        "No person detected. Stand 2 to 4 meters away, full body in view, with good light.";
+      cameraHintEl.hidden = false;
+    }
+  }
+
+  function waitForVideoReady(videoEl) {
+    if (videoEl.videoWidth > 0 && !videoEl.paused && videoEl.readyState >= 2) {
+      return Promise.resolve();
+    }
+    return new Promise((resolve) => {
+      const checkReady = () => {
+        if (videoEl.videoWidth > 0 && !videoEl.paused && videoEl.readyState >= 2) {
+          cleanup();
+          resolve();
+        }
+      };
+      const cleanup = () => {
+        videoEl.removeEventListener("loadedmetadata", checkReady);
+        videoEl.removeEventListener("playing", checkReady);
+        videoEl.removeEventListener("canplay", checkReady);
+      };
+      videoEl.addEventListener("loadedmetadata", checkReady);
+      videoEl.addEventListener("playing", checkReady);
+      videoEl.addEventListener("canplay", checkReady);
+    });
   }
 
   async function startCamera() {
@@ -187,9 +287,13 @@
     }
 
     stopCurrentSource();
-    latestBoxes = [];
-    latestAlert = false;
     updateStatusUI(false);
+
+    // Default live camera confidence to 0.5 unless user saved another value
+    if (loadConfidence() === null) {
+      inputConfidence.value = String(DEFAULT_LIVE_CONFIDENCE);
+      confidenceValueEl.textContent = DEFAULT_LIVE_CONFIDENCE.toFixed(2);
+    }
 
     try {
       const constraints = {
@@ -201,14 +305,17 @@
         },
       };
       currentStream = await navigator.mediaDevices.getUserMedia(constraints);
+      cameraActive = true;
       video.srcObject = currentStream;
       video.loop = false;
       await video.play();
+      await waitForVideoReady(video);
       viewport.classList.add("has-video");
       placeholder.classList.add("hidden");
       syncOverlaySize();
       ensureDetectionLoop();
     } catch (err) {
+      cameraActive = false;
       console.error("Camera error:", err);
       placeholder.classList.remove("hidden");
       zoneHintEl.textContent = "Could not open camera. Check permissions or upload a video.";
@@ -232,8 +339,6 @@
     if (!file) return;
 
     stopCurrentSource();
-    latestBoxes = [];
-    latestAlert = false;
     updateStatusUI(false);
 
     currentObjectUrl = URL.createObjectURL(file);
@@ -244,10 +349,15 @@
     viewport.classList.add("has-video");
     placeholder.classList.add("hidden");
 
-    video.play().catch((err) => {
-      console.warn("Video play failed:", err);
-    });
-    ensureDetectionLoop();
+    video.play()
+      .then(() => waitForVideoReady(video))
+      .then(() => {
+        syncOverlaySize();
+        ensureDetectionLoop();
+      })
+      .catch((err) => {
+        console.warn("Video play failed:", err);
+      });
     // Allow re-uploading the same file later if desired
     event.target.value = "";
   }
@@ -404,6 +514,8 @@
     zonePoints = [];
     zoneClosed = false;
     latestAlert = false;
+    lastValidAlert = false;
+    wasInZone = false;
     lastInZoneCount = 0;
     lastAlertFlag = false;
     updateStatusUI(false);
@@ -511,6 +623,8 @@
 
     requestInFlight = true;
     const apiStart = performance.now();
+    const controller = new AbortController();
+    const timeoutId = setTimeout(() => controller.abort(), API_TIMEOUT_MS);
 
     try {
       const targetWidth = Math.min(MAX_FRAME_WIDTH, video.videoWidth);
@@ -537,43 +651,85 @@
       const response = await fetch("/api/detect", {
         method: "POST",
         body: formData,
+        signal: controller.signal,
       });
 
       lastApiMs = Math.round(performance.now() - apiStart);
 
       if (!response.ok) {
         console.warn("Detection request failed:", response.status);
-        updateDebugLine();
+        setServerHint("Server not responding");
+        applyMissTolerance();
         return;
       }
 
+      setServerHint("");
       const data = await response.json();
-      latestBoxes = Array.isArray(data.boxes) ? data.boxes : [];
-      latestAlert = Boolean(data.alert);
+      const rawBoxes = Array.isArray(data.boxes) ? data.boxes : [];
+      const rawAlert = Boolean(data.alert);
 
-      const inZoneFromBoxes = latestBoxes.filter((b) => Boolean(b.in_zone)).length;
-      lastPeopleCount =
-        typeof data.person_count === "number" ? data.person_count : latestBoxes.length;
-      lastInZoneCount =
-        typeof data.violation_count === "number" ? data.violation_count : inZoneFromBoxes;
+      if (rawBoxes.length > 0) {
+        consecutiveMisses = 0;
+        latestBoxes = rawBoxes;
+        latestAlert = rawAlert;
+        lastValidBoxes = rawBoxes;
+        lastValidAlert = rawAlert;
+      } else {
+        applyMissTolerance();
+      }
+
+      const effectiveInZoneCount = latestBoxes.filter((b) => Boolean(b.in_zone)).length;
+      lastPeopleCount = latestBoxes.length;
+      lastInZoneCount = effectiveInZoneCount;
       lastAlertFlag = latestAlert;
 
       drawOverlay();
       updateStatusUI(latestAlert);
+      updateNoPersonHint();
       updateDebugLine();
 
       if (latestAlert) {
-        handleViolationAlert(lastInZoneCount || 1);
+        if (!wasInZone) {
+          handleViolationAlert(effectiveInZoneCount || 1);
+        }
+        wasInZone = true;
+      } else {
+        wasInZone = false;
       }
     } catch (err) {
       lastApiMs = Math.round(performance.now() - apiStart);
-      updateDebugLine();
+      setServerHint("Server not responding");
+      applyMissTolerance();
       console.warn("Detection error:", err);
     } finally {
+      clearTimeout(timeoutId);
       requestInFlight = false;
       const elapsed = performance.now() - apiStart;
       scheduleNextTick(Math.max(0, DETECT_INTERVAL_MS - elapsed));
     }
+  }
+
+  function applyMissTolerance() {
+    consecutiveMisses += 1;
+    if (consecutiveMisses <= MAX_MISS_FRAMES && lastValidBoxes.length > 0) {
+      latestBoxes = lastValidBoxes;
+      latestAlert = lastValidAlert;
+    } else {
+      latestBoxes = [];
+      latestAlert = false;
+      lastValidBoxes = [];
+      lastValidAlert = false;
+      wasInZone = false;
+    }
+
+    lastPeopleCount = latestBoxes.length;
+    lastInZoneCount = latestBoxes.filter((b) => Boolean(b.in_zone)).length;
+    lastAlertFlag = latestAlert;
+
+    drawOverlay();
+    updateStatusUI(latestAlert);
+    updateNoPersonHint();
+    updateDebugLine();
   }
 
   function updateStatusUI(isAlert) {
@@ -757,7 +913,9 @@
   btnClearLog.addEventListener("click", clearLog);
   btnDownloadCsv.addEventListener("click", downloadCsv);
   inputConfidence.addEventListener("input", () => {
-    confidenceValueEl.textContent = Number(inputConfidence.value).toFixed(2);
+    const val = Number(inputConfidence.value);
+    confidenceValueEl.textContent = val.toFixed(2);
+    saveConfidence(val);
   });
 
   overlay.addEventListener("pointerdown", handleCanvasPointerDown);
@@ -773,6 +931,12 @@
   }
 
   // Initial load from localStorage
+  const savedConfidence = loadConfidence();
+  const initialConfidence =
+    savedConfidence !== null ? savedConfidence : DEFAULT_LIVE_CONFIDENCE;
+  inputConfidence.value = String(initialConfidence);
+  confidenceValueEl.textContent = initialConfidence.toFixed(2);
+
   events = loadEvents();
   violationTotal = events.length;
   updateZoneUI();

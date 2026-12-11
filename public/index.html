@@ -29,9 +29,9 @@
 
       <div class="controls-bar controls-confidence">
         <label class="slider-label" for="input-confidence">
-          Detection confidence: <span id="confidence-value">0.80</span>
+          Detection confidence: <span id="confidence-value">0.50</span>
         </label>
-        <input type="range" id="input-confidence" min="0.5" max="0.95" step="0.05" value="0.8">
+        <input type="range" id="input-confidence" min="0.5" max="0.95" step="0.05" value="0.5">
       </div>
 
       <div class="viewport" id="viewport">
@@ -39,6 +39,9 @@
         <canvas id="overlay"></canvas>
         <div class="viewport-placeholder" id="viewport-placeholder">No video source active</div>
       </div>
+
+      <p class="hint-line" id="camera-hint" hidden></p>
+      <p class="hint-line" id="server-hint" hidden></p>
 
       <div class="status-strip" aria-live="polite">
         <div class="metric">

@@ -255,6 +255,12 @@ input[type="range"]::-moz-range-thumb {
   word-break: break-word;
 }
 
+.hint-line {
+  margin: 8px 0 0;
+  font-size: 0.875rem;
+  color: var(--muted-text);
+}
+
 /* Event log panel */
 .log-header {
   display: flex;
