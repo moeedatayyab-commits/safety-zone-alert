@@ -28,9 +28,11 @@
   const AUTO_DOWNLOAD_STORAGE_KEY = "safetyzone_auto_download_v1";
 
   // Colors matching the CSS palette
-  const COLOR_ALERT = "#c0392b";
-  const COLOR_BOX_SAFE = "#f2f2f0";
-  const COLOR_TEXT_DARK = "#1a1a1a";
+  const COLOR_ALERT = "#e5484d";
+  const COLOR_ZONE_FILL = "rgba(229, 72, 77, 0.25)";
+  const COLOR_BOX_SAFE = "#f2a900";
+  const COLOR_TEXT_DARK = "#121416";
+  const COLOR_TEXT_LIGHT = "#ece9e2";
 
   // DOM elements
   const video = document.getElementById("video");
@@ -430,7 +432,7 @@
 
       if (zoneClosed && zonePoints.length >= 3) {
         ctx.closePath();
-        ctx.fillStyle = "rgba(192, 57, 43, 0.16)";
+        ctx.fillStyle = COLOR_ZONE_FILL;
         ctx.fill();
       }
 
@@ -471,7 +473,7 @@
 
       ctx.fillStyle = box.in_zone ? COLOR_ALERT : COLOR_TEXT_DARK;
       ctx.fillRect(x1, tagY - 16, textWidth + 8, 16);
-      ctx.fillStyle = "#f2f2f0";
+      ctx.fillStyle = COLOR_TEXT_LIGHT;
       ctx.fillText(label, x1 + 4, tagY - 4);
 
       // Bottom-center point used for polygon test
