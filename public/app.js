@@ -12,7 +12,7 @@
   // Configuration constants
   const DETECT_INTERVAL_MS = 333; // Target interval between requests (~3 FPS max)
   const ALERT_COOLDOWN_MS = 5000; // 5 seconds between logged alerts and alarms
-  const API_TIMEOUT_MS = 5000;    // Abort /api/detect if no response within 5s
+  const API_TIMEOUT_MS = 8000;    // Abort /api/detect if no response within 8s (cold start safe)
   const MAX_MISS_FRAMES = 2;      // Keep boxes/presence for up to 2 missed responses
   const NO_PERSON_HINT_MS = 5000; // Show camera framing hint after 5s with 0 people
   const MAX_FRAME_WIDTH = 480;    // Downscale frame width sent to backend
@@ -26,6 +26,10 @@
   const CONF_STORAGE_KEY = "safetyzone_confidence_v1";
   const SEND_ALERT_STORAGE_KEY = "safetyzone_send_alert_v1";
   const AUTO_DOWNLOAD_STORAGE_KEY = "safetyzone_auto_download_v1";
+  const ANALYZE_STEP_SECONDS = 0.25;  // Video time step between analysed frames (Analyze mode)
+  const ANALYZE_TIMEOUT_MS = 15000;   // Longer timeout per frame in Analyze mode
+  const ANALYZE_RETRIES = 2;          // Retries for a failed frame before it is skipped
+  const EDGE_SNAP_PX = 24;            // Zone points tapped near the video edge snap to the edge
 
   // Colors matching the CSS palette
   const COLOR_ALERT = "#e5484d";
@@ -63,6 +67,10 @@
   const debugLineEl = document.getElementById("debug-line");
   const eventListEl = document.getElementById("event-list");
   const emptyLogEl = document.getElementById("empty-log");
+  const chkAnalysisAlerts = document.getElementById("chk-analysis-alerts");
+  const analysisProgressEl = document.getElementById("analysis-progress");
+  const analysisSummaryEl = document.getElementById("analysis-summary");
+  const btnDownloadSummary = document.getElementById("btn-download-summary");
 
   const overlayCtx = overlay.getContext("2d");
   const captureCanvas = document.createElement("canvas");
@@ -96,6 +104,14 @@
   let lastValidAlert = false;
   let wasInZone = false;
   let zeroPeopleSince = null;
+  let sourceType = null;            // "camera" | "video" | null
+  let analysisRunning = false;
+  let analysisRunId = 0;            // changes when an analysis is cancelled or replaced
+  let analysisStopRequested = false;
+  let lastAlertVideoTime = null;
+  let analysisViolationTimes = [];
+  let analysisLog = [];             // one row per analysed frame
+  let analysisSummary = null;
 
   // ---- LocalStorage helpers (wrapped in try/catch for privacy modes / quota) ----
 
@@ -227,6 +243,9 @@
   // ---- Video source management ----
 
   function stopCurrentSource() {
+    cancelAnalysis();
+    sourceType = null;
+    video.onerror = null;
     cameraActive = false;
     if (currentStream) {
       currentStream.getTracks().forEach((track) => track.stop());
@@ -318,7 +337,10 @@
     }
 
     stopCurrentSource();
+    if (systemRunning && analysisStopRequested) stopSystem();
     updateStatusUI(false);
+    clearAnalysisOutput();
+    sourceType = "camera";
 
     // Default live camera confidence to 0.5 unless user saved another value
     if (loadConfidence() === null) {
@@ -347,6 +369,7 @@
       ensureDetectionLoop();
     } catch (err) {
       cameraActive = false;
+      sourceType = null;
       console.error("Camera error:", err);
       placeholder.classList.remove("hidden");
       zoneHintEl.textContent = "Could not open camera. Check permissions or upload a video.";
@@ -365,30 +388,50 @@
     }
   }
 
+  function onUploadedVideoReady() {
+    // Show the first frame so the zone can be drawn; do not play (Analyze mode steps through the video)
+    try {
+      video.pause();
+      if (video.currentTime < 0.05) video.currentTime = 0.05;
+    } catch (err) {
+      console.warn("Could not show first frame:", err);
+    }
+    video.addEventListener("seeked", syncOverlaySize, { once: true });
+    syncOverlaySize();
+    zoneHintEl.textContent =
+      "Video loaded. Tap the video to draw the zone, press Close zone, then Start system.";
+  }
+
   function handleVideoUpload(event) {
     const file = event.target.files && event.target.files[0];
     if (!file) return;
 
     stopCurrentSource();
+    if (systemRunning) stopSystem();
     updateStatusUI(false);
+    clearAnalysisOutput();
+    sourceType = "video";
 
     currentObjectUrl = URL.createObjectURL(file);
-    video.src = currentObjectUrl;
-    video.loop = true;
+    video.autoplay = false;
+    video.loop = false;
     video.muted = true;
+    video.defaultMuted = true;
     video.playsInline = true;
+    video.preload = "auto";
+    video.onerror = () => {
+      if (!video.getAttribute("src")) return;
+      zoneHintEl.textContent =
+        "This video format cannot be played in this browser. Record in landscape with the most compatible (H.264) setting.";
+    };
+    video.addEventListener("loadeddata", onUploadedVideoReady, { once: true });
+    video.addEventListener("loadedmetadata", onUploadedVideoReady, { once: true });
+    video.src = currentObjectUrl;
+    video.load();
     viewport.classList.add("has-video");
     placeholder.classList.add("hidden");
-
-    video.play()
-      .then(() => waitForVideoReady(video))
-      .then(() => {
-        syncOverlaySize();
-        ensureDetectionLoop();
-      })
-      .catch((err) => {
-        console.warn("Video play failed:", err);
-      });
+    zoneHintEl.textContent = "Loading video...";
+    updateDebugLine();
     // Allow re-uploading the same file later if desired
     event.target.value = "";
   }
@@ -517,12 +560,19 @@
       videoRect.width > 0 && videoRect.height > 0 ? videoRect : canvasRect;
     if (refRect.width === 0 || refRect.height === 0) return;
 
-    const x = Number(
+    let x = Number(
       Math.max(0, Math.min(1, (event.clientX - refRect.left) / refRect.width)).toFixed(4)
     );
-    const y = Number(
+    let y = Number(
       Math.max(0, Math.min(1, (event.clientY - refRect.top) / refRect.height)).toFixed(4)
     );
+    // Snap points tapped near an edge exactly onto that edge, so the zone can reach the frame border
+    const snapX = EDGE_SNAP_PX / refRect.width;
+    const snapY = EDGE_SNAP_PX / refRect.height;
+    if (x < snapX) x = 0;
+    else if (x > 1 - snapX) x = 1;
+    if (y < snapY) y = 0;
+    else if (y > 1 - snapY) y = 1;
 
     zonePoints.push({ x, y });
     updateZoneUI();
@@ -558,13 +608,17 @@
     if (!debugLineEl) return;
     const zoneState = zoneClosed ? "closed" : "open";
     const systemState = systemRunning ? "on" : "off";
+    const sourceLabel = sourceType === "video" ? "video" : sourceType === "camera" ? "camera" : "none";
+    const videoTimeLabel =
+      sourceType === "video" ? ` | Video time: ${(video.currentTime || 0).toFixed(1)} s` : "";
     debugLineEl.textContent =
       `Zone: ${zoneState} (${zonePoints.length} points) | ` +
       `System: ${systemState} | ` +
       `People: ${lastPeopleCount} | ` +
       `In zone: ${lastInZoneCount} | ` +
       `Last alert flag: ${lastAlertFlag} | ` +
-      `Last API ms: ${lastApiMs}`;
+      `Last API ms: ${lastApiMs} | ` +
+      `Source: ${sourceLabel}${videoTimeLabel}`;
   }
 
   function updateZoneUI() {
@@ -585,6 +639,283 @@
       zoneHintEl.textContent = "Tap on video to mark zone points.";
     }
     updateDebugLine();
+  }
+
+  // ---- Analyze mode (uploaded videos): frame by frame, no frame is skipped ----
+
+  function cancelAnalysis() {
+    analysisRunId += 1; // invalidates any running analysis loop
+    analysisRunning = false;
+    analysisStopRequested = false;
+  }
+
+  function sleep(ms) {
+    return new Promise((resolve) => setTimeout(resolve, ms));
+  }
+
+  function clearAnalysisOutput() {
+    analysisSummary = null;
+    analysisLog = [];
+    analysisViolationTimes = [];
+    if (analysisProgressEl) {
+      analysisProgressEl.textContent = "";
+      analysisProgressEl.hidden = true;
+    }
+    if (analysisSummaryEl) {
+      analysisSummaryEl.textContent = "";
+      analysisSummaryEl.hidden = true;
+    }
+    if (btnDownloadSummary) btnDownloadSummary.hidden = true;
+  }
+
+  function waitForPaintedFrame() {
+    return new Promise((resolve) => {
+      if (typeof video.requestVideoFrameCallback === "function") {
+        const timer = setTimeout(resolve, 300);
+        video.requestVideoFrameCallback(() => {
+          clearTimeout(timer);
+          resolve();
+        });
+      } else {
+        setTimeout(resolve, 60);
+      }
+    });
+  }
+
+  function seekTo(timeSec) {
+    return new Promise((resolve) => {
+      const target = Math.max(0, timeSec);
+      if (Math.abs(video.currentTime - target) < 0.001 && video.readyState >= 2) {
+        resolve();
+        return;
+      }
+      let done = false;
+      const finish = () => {
+        if (done) return;
+        done = true;
+        clearTimeout(timer);
+        video.removeEventListener("seeked", finish);
+        resolve();
+      };
+      const timer = setTimeout(finish, 4000); // never hang on a browser that skips "seeked"
+      video.addEventListener("seeked", finish);
+      try {
+        video.currentTime = target;
+      } catch (err) {
+        finish();
+      }
+    }).then(waitForPaintedFrame);
+  }
+
+  async function detectCurrentFrame(timeoutMs) {
+    const controller = new AbortController();
+    const timeoutId = setTimeout(() => controller.abort(), timeoutMs);
+    try {
+      const targetWidth = Math.min(MAX_FRAME_WIDTH, video.videoWidth);
+      const targetHeight = Math.max(
+        1,
+        Math.round((targetWidth / video.videoWidth) * video.videoHeight)
+      );
+      captureCanvas.width = targetWidth;
+      captureCanvas.height = targetHeight;
+      captureCtx.drawImage(video, 0, 0, targetWidth, targetHeight);
+      const blob = await new Promise((resolve) =>
+        captureCanvas.toBlob(resolve, "image/jpeg", JPEG_QUALITY)
+      );
+      if (!blob) return null;
+      const formData = new FormData();
+      formData.append("file", blob, "frame.jpg");
+      formData.append("zone", JSON.stringify(zonePoints));
+      formData.append("confidence", inputConfidence.value);
+      const response = await fetch("/api/detect", {
+        method: "POST",
+        body: formData,
+        signal: controller.signal,
+      });
+      if (!response.ok) return null;
+      return await response.json();
+    } catch (err) {
+      console.warn("Analyze frame failed:", err);
+      return null;
+    } finally {
+      clearTimeout(timeoutId);
+    }
+  }
+
+  async function startAnalysis() {
+    if (analysisRunning || sourceType !== "video") return;
+
+    // Called from the Start system tap: wake the video up so iPhone/Android decode a frame
+    let primePromise = Promise.resolve();
+    if (video.readyState < 2) {
+      try {
+        primePromise = video.play().then(() => video.pause()).catch(() => {});
+      } catch (err) {
+        primePromise = Promise.resolve();
+      }
+    }
+
+    analysisRunning = true;
+    analysisStopRequested = false;
+    const runId = ++analysisRunId;
+    const isStale = () => runId !== analysisRunId || analysisStopRequested;
+
+    clearAnalysisOutput();
+    resetDetectionState();
+    lastAlertVideoTime = null;
+    updateStatusUI(false);
+
+    await primePromise;
+    for (let i = 0; i < 50 && video.readyState < 2 && !isStale(); i += 1) {
+      await sleep(100);
+    }
+
+    const duration = video.duration;
+    if (isStale() && runId !== analysisRunId) return;
+    if (!isFinite(duration) || duration <= 0 || !video.videoWidth) {
+      zoneHintEl.textContent =
+        "Cannot read this video. Record in landscape with the most compatible (H.264) setting and upload again.";
+      analysisRunning = false;
+      stopSystem();
+      return;
+    }
+
+    let framesDone = 0;
+    let failedFrames = 0;
+    let apiMsTotal = 0;
+    if (analysisProgressEl) analysisProgressEl.hidden = false;
+    wasInZone = false;
+
+    for (let t = 0; t <= duration && !isStale(); t += ANALYZE_STEP_SECONDS) {
+      const frameTime = Math.min(t, Math.max(0, duration - 0.05));
+      await seekTo(frameTime);
+      if (isStale()) break;
+
+      let data = null;
+      let apiMs = 0;
+      for (let attempt = 0; attempt <= ANALYZE_RETRIES && !isStale(); attempt += 1) {
+        const started = performance.now();
+        data = await detectCurrentFrame(ANALYZE_TIMEOUT_MS);
+        apiMs = Math.round(performance.now() - started);
+        if (data) break;
+      }
+      if (isStale()) break;
+
+      if (data) {
+        lastApiMs = apiMs;
+        apiMsTotal += apiMs;
+        framesDone += 1;
+        setServerHint("");
+        applyDetectionResult(data);
+      } else {
+        failedFrames += 1;
+        setServerHint("Server not responding, frame skipped");
+      }
+
+      analysisLog.push({
+        t: frameTime,
+        people: lastPeopleCount,
+        inZone: lastInZoneCount,
+        alert: latestAlert,
+        apiMs: data ? apiMs : "",
+        ok: Boolean(data),
+      });
+      if (analysisProgressEl) {
+        analysisProgressEl.textContent =
+          `Analyzed ${frameTime.toFixed(1)} s of ${duration.toFixed(1)} s ` +
+          `(${framesDone} frames, ${failedFrames} failed)`;
+      }
+      updateDebugLine();
+    }
+
+    if (runId !== analysisRunId) return; // cancelled by a new source: no summary
+
+    const stopped = analysisStopRequested;
+    const lastRow = analysisLog.length ? analysisLog[analysisLog.length - 1] : null;
+    analysisSummary = {
+      status: stopped ? "stopped by user" : "completed",
+      video_length_s: duration.toFixed(1),
+      analysed_until_s: lastRow ? lastRow.t.toFixed(1) : "0.0",
+      step_s: ANALYZE_STEP_SECONDS,
+      confidence: inputConfidence.value,
+      frames_analysed: framesDone,
+      frames_failed: failedFrames,
+      violations: analysisViolationTimes.length,
+      violation_times_s: analysisViolationTimes.map((v) => v.toFixed(1)).join(" "),
+      avg_api_ms: framesDone ? Math.round(apiMsTotal / framesDone) : 0,
+    };
+    if (analysisSummaryEl) {
+      analysisSummaryEl.textContent =
+        `Analysis ${analysisSummary.status}\n` +
+        `Video length: ${analysisSummary.video_length_s} s (analysed until ${analysisSummary.analysed_until_s} s)\n` +
+        `Frames analysed: ${framesDone}, failed: ${failedFrames} (every ${ANALYZE_STEP_SECONDS} s)\n` +
+        `Confidence: ${analysisSummary.confidence}\n` +
+        `Violations: ${analysisSummary.violations}` +
+        (analysisViolationTimes.length ? ` at video time ${analysisSummary.violation_times_s} s` : "") +
+        `\nAverage API time: ${analysisSummary.avg_api_ms} ms per frame`;
+      analysisSummaryEl.hidden = false;
+    }
+    if (btnDownloadSummary) btnDownloadSummary.hidden = false;
+    if (analysisProgressEl) {
+      analysisProgressEl.textContent = stopped ? "Analysis stopped." : "Analysis completed.";
+    }
+
+    analysisRunning = false;
+    analysisStopRequested = false;
+    stopSystem();
+    updateStatusUI(false);
+    updateDebugLine();
+  }
+
+  function downloadSummaryCsv() {
+    if (!analysisSummary) return;
+    const lines = ["key,value"];
+    Object.entries(analysisSummary).forEach(([key, value]) => {
+      lines.push(`${escapeCsvCell(key)},${escapeCsvCell(value)}`);
+    });
+    lines.push("");
+    lines.push("video_time_s,people,in_zone,alert,api_ms,frame_ok");
+    analysisLog.forEach((row) => {
+      lines.push(
+        [row.t.toFixed(2), row.people, row.inZone, row.alert, row.apiMs, row.ok].join(",")
+      );
+    });
+    const blob = new Blob([lines.join("\n")], { type: "text/csv;charset=utf-8;" });
+    downloadBlob(blob, `safety-zone-analysis-${new Date().toISOString().slice(0, 10)}.csv`);
+  }
+
+  function applyDetectionResult(data) {
+    const rawBoxes = Array.isArray(data.boxes) ? data.boxes : [];
+    const rawAlert = Boolean(data.alert);
+
+    if (rawBoxes.length > 0) {
+      consecutiveMisses = 0;
+      latestBoxes = rawBoxes;
+      latestAlert = rawAlert;
+      lastValidBoxes = rawBoxes;
+      lastValidAlert = rawAlert;
+    } else {
+      applyMissTolerance();
+    }
+
+    const effectiveInZoneCount = latestBoxes.filter((b) => Boolean(b.in_zone)).length;
+    lastPeopleCount = latestBoxes.length;
+    lastInZoneCount = effectiveInZoneCount;
+    lastAlertFlag = latestAlert;
+
+    drawOverlay();
+    updateStatusUI(latestAlert);
+    updateNoPersonHint();
+    updateDebugLine();
+
+    if (latestAlert) {
+      if (!wasInZone) {
+        handleViolationAlert(effectiveInZoneCount || 1);
+      }
+      wasInZone = true;
+    } else {
+      wasInZone = false;
+    }
   }
 
   // ---- Detection loop ----
@@ -613,6 +944,18 @@
 
   function startSystem() {
     unlockAudio();
+    if (sourceType === "video") {
+      if (!(zoneClosed && zonePoints.length >= 3)) {
+        zoneHintEl.textContent = "Draw the zone and press Close zone first, then press Start system.";
+        return;
+      }
+      systemRunning = true;
+      btnStartSystem.textContent = "Stop system";
+      btnStartSystem.classList.add("is-active");
+      updateDebugLine();
+      startAnalysis();
+      return;
+    }
     if ((video.src || video.srcObject) && video.paused) {
       video.play().catch(() => {});
     }
@@ -625,6 +968,7 @@
   }
 
   function stopSystem() {
+    if (analysisRunning) analysisStopRequested = true;
     systemRunning = false;
     btnStartSystem.textContent = "Start system";
     btnStartSystem.classList.remove("is-active");
@@ -636,6 +980,7 @@
       clearTimeout(detectTimer);
       detectTimer = null;
     }
+    if (sourceType === "video") return; // Uploaded videos are processed by Analyze mode instead
     if (requestInFlight) return;
 
     const hasClosedZone = zoneClosed && zonePoints.length >= 3;
@@ -696,37 +1041,7 @@
 
       setServerHint("");
       const data = await response.json();
-      const rawBoxes = Array.isArray(data.boxes) ? data.boxes : [];
-      const rawAlert = Boolean(data.alert);
-
-      if (rawBoxes.length > 0) {
-        consecutiveMisses = 0;
-        latestBoxes = rawBoxes;
-        latestAlert = rawAlert;
-        lastValidBoxes = rawBoxes;
-        lastValidAlert = rawAlert;
-      } else {
-        applyMissTolerance();
-      }
-
-      const effectiveInZoneCount = latestBoxes.filter((b) => Boolean(b.in_zone)).length;
-      lastPeopleCount = latestBoxes.length;
-      lastInZoneCount = effectiveInZoneCount;
-      lastAlertFlag = latestAlert;
-
-      drawOverlay();
-      updateStatusUI(latestAlert);
-      updateNoPersonHint();
-      updateDebugLine();
-
-      if (latestAlert) {
-        if (!wasInZone) {
-          handleViolationAlert(effectiveInZoneCount || 1);
-        }
-        wasInZone = true;
-      } else {
-        wasInZone = false;
-      }
+      applyDetectionResult(data);
     } catch (err) {
       lastApiMs = Math.round(performance.now() - apiStart);
       setServerHint("Server not responding");
@@ -878,10 +1193,23 @@
 
   function handleViolationAlert(inZoneCount) {
     const now = Date.now();
-    if (now - lastAlertTimestamp < ALERT_COOLDOWN_MS) {
-      return;
+    const inAnalysis = analysisRunning;
+    const videoTime = inAnalysis ? Number(video.currentTime.toFixed(2)) : null;
+    if (inAnalysis) {
+      // Analyze mode: same cooldown rule, measured in video time
+      if (lastAlertVideoTime !== null && videoTime - lastAlertVideoTime < ALERT_COOLDOWN_MS / 1000) {
+        return;
+      }
+      lastAlertVideoTime = videoTime;
+      analysisViolationTimes.push(videoTime);
+    } else {
+      if (now - lastAlertTimestamp < ALERT_COOLDOWN_MS) {
+        return;
+      }
+      lastAlertTimestamp = now;
     }
-    lastAlertTimestamp = now;
+    // During analysis, Discord and auto-download only run if "Send alerts during analysis" is on
+    const allowExtras = !inAnalysis || Boolean(chkAnalysisAlerts && chkAnalysisAlerts.checked);
 
     // Record snapshot event and increment counter first, independent of audio/vibrate/notify
     const eventDate = new Date(now);
@@ -904,7 +1232,7 @@
     }
 
     const entry = {
-      id: `${now}`,
+      id: `${now}_${violationTotal + 1}`,
       timestamp: timestampIso,
       timeLabel,
       filename,
@@ -914,6 +1242,7 @@
           ? "1 person entered danger zone"
           : `${inZoneCount} people entered danger zone`,
       thumbnail,
+      videoTime,
     };
 
     violationTotal += 1;
@@ -953,7 +1282,7 @@
             if (!blob) return;
             snapshotBlobsById.set(entry.id, blob);
 
-            if (chkAutoDownload && chkAutoDownload.checked) {
+            if (allowExtras && chkAutoDownload && chkAutoDownload.checked) {
               try {
                 downloadBlob(blob, filename);
               } catch (err) {
@@ -961,7 +1290,7 @@
               }
             }
 
-            if (chkSendAlert && chkSendAlert.checked) {
+            if (allowExtras && chkSendAlert && chkSendAlert.checked) {
               sendDiscordAlert(blob, filename, caption);
             }
           },
@@ -1002,7 +1331,11 @@
 
       const timeEl = document.createElement("span");
       timeEl.className = "event-time";
-      timeEl.textContent = ev.timeLabel || ev.timestamp;
+      timeEl.textContent =
+        (ev.timeLabel || ev.timestamp) +
+        (ev.videoTime !== null && ev.videoTime !== undefined
+          ? ` | video ${Number(ev.videoTime).toFixed(1)} s`
+          : "");
 
       const textEl = document.createElement("span");
       textEl.className = "event-text";
@@ -1052,11 +1385,12 @@
   function downloadCsv() {
     if (events.length === 0) return;
 
-    const header = ["timestamp", "time", "violations_in_frame", "message"];
+    const header = ["timestamp", "time", "video_time_s", "violations_in_frame", "message"];
     const rows = events.map((ev) =>
       [
         escapeCsvCell(ev.timestamp),
         escapeCsvCell(ev.timeLabel),
+        escapeCsvCell(ev.videoTime !== null && ev.videoTime !== undefined ? ev.videoTime : ""),
         escapeCsvCell(ev.violations),
         escapeCsvCell(ev.message),
       ].join(",")
@@ -1098,6 +1432,7 @@
   }
 
   btnClearLog.addEventListener("click", clearLog);
+  if (btnDownloadSummary) btnDownloadSummary.addEventListener("click", downloadSummaryCsv);
   btnDownloadCsv.addEventListener("click", downloadCsv);
   inputConfidence.addEventListener("input", () => {
     const val = Number(inputConfidence.value);

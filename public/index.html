@@ -36,6 +36,10 @@
           <input type="checkbox" id="chk-auto-download">
           Auto-download snapshot
         </label>
+        <label class="checkbox-label" for="chk-analysis-alerts">
+          <input type="checkbox" id="chk-analysis-alerts">
+          Send alerts during analysis
+        </label>
       </div>
 
       <div class="controls-bar controls-confidence">
@@ -46,13 +50,14 @@
       </div>
 
       <div class="viewport" id="viewport">
-        <video id="video" playsinline webkit-playsinline muted autoplay></video>
+        <video id="video" playsinline webkit-playsinline muted preload="auto"></video>
         <canvas id="overlay"></canvas>
         <div class="viewport-placeholder" id="viewport-placeholder">No video source active</div>
       </div>
 
       <p class="hint-line" id="camera-hint" hidden></p>
       <p class="hint-line" id="server-hint" hidden></p>
+      <p class="hint-line" id="analysis-progress" hidden></p>
 
       <div class="status-strip" aria-live="polite">
         <div class="metric">
@@ -71,6 +76,11 @@
 
       <div class="debug-line" id="debug-line">
         Zone: open (0 points) | System: off | People: 0 | In zone: 0 | Last alert flag: false | Last API ms: 0
+      </div>
+
+      <pre class="analysis-summary" id="analysis-summary" hidden></pre>
+      <div class="analysis-actions">
+        <button type="button" id="btn-download-summary" hidden>Download summary CSV</button>
       </div>
     </section>
 
