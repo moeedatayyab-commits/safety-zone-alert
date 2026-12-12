@@ -69,6 +69,28 @@ body {
   margin-bottom: 10px;
 }
 
+.controls-alerts {
+  margin-bottom: 10px;
+  gap: 16px;
+}
+
+.checkbox-label {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 0.875rem;
+  color: var(--text);
+  cursor: pointer;
+}
+
+.checkbox-label input[type="checkbox"] {
+  width: 15px;
+  height: 15px;
+  margin: 0;
+  accent-color: var(--text);
+  cursor: pointer;
+}
+
 button {
   appearance: none;
   background-color: var(--surface);
@@ -316,6 +338,7 @@ input[type="range"]::-moz-range-thumb {
   flex-direction: column;
   gap: 2px;
   min-width: 0;
+  flex: 1;
 }
 
 .event-time {
@@ -326,6 +349,19 @@ input[type="range"]::-moz-range-thumb {
 .event-text {
   font-size: 0.9375rem;
   color: var(--text);
+}
+
+.event-download {
+  margin-left: auto;
+  font-size: 0.875rem;
+  color: var(--text);
+  text-decoration: underline;
+  flex-shrink: 0;
+  cursor: pointer;
+}
+
+.event-download:hover {
+  color: var(--alert-red);
 }
 
 /* Two-column desktop layout: video left, log right */

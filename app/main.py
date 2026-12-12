@@ -7,17 +7,22 @@ a user-defined danger zone polygon using OpenCV's pointPolygonTest.
 """
 
 import json
+import os
 from pathlib import Path
 from typing import Any
 
 import cv2
+import httpx
 import numpy as np
 import onnxruntime as ort
+from dotenv import load_dotenv
 from fastapi import FastAPI, File, Form, HTTPException, UploadFile
+from fastapi.responses import JSONResponse
 from fastapi.staticfiles import StaticFiles
 
 # Paths relative to the project root so the app works both locally and on Vercel
 BASE_DIR = Path(__file__).resolve().parent.parent
+load_dotenv(BASE_DIR / ".env")
 MODEL_PATH = BASE_DIR / "models" / "yolov8n.onnx"
 PUBLIC_DIR = BASE_DIR / "public"
 
@@ -287,6 +292,80 @@ async def detect(
         "person_count": len(boxes_out),
         "violation_count": sum(1 for b in boxes_out if b["in_zone"]),
     }
+
+
+@app.post("/api/notify")
+async def notify(
+    snapshot: UploadFile = File(...),
+    caption: str = Form(""),
+) -> JSONResponse:
+    """
+    Forward a violation snapshot and caption to the configured Discord webhook.
+    Never logs or exposes the webhook URL, and always returns JSON on failure.
+    """
+    webhook_url = os.environ.get("DISCORD_WEBHOOK_URL", "").strip()
+    if not webhook_url:
+        return JSONResponse(
+            status_code=503,
+            content={"ok": False, "error": "Discord webhook is not configured"},
+        )
+
+    try:
+        snapshot_bytes = await snapshot.read()
+    except Exception:
+        return JSONResponse(
+            status_code=400,
+            content={"ok": False, "error": "Could not read snapshot"},
+        )
+
+    if not snapshot_bytes:
+        return JSONResponse(
+            status_code=400,
+            content={"ok": False, "error": "Empty snapshot upload"},
+        )
+
+    filename = snapshot.filename or "snapshot.jpg"
+    content_type = snapshot.content_type or "image/jpeg"
+
+    try:
+        async with httpx.AsyncClient(timeout=8.0) as client:
+            response = await client.post(
+                webhook_url,
+                data={"content": caption},
+                files={"file": (filename, snapshot_bytes, content_type)},
+            )
+    except httpx.TimeoutException:
+        return JSONResponse(
+            status_code=504,
+            content={"ok": False, "error": "Discord notification timed out"},
+        )
+    except httpx.RequestError:
+        return JSONResponse(
+            status_code=502,
+            content={"ok": False, "error": "Could not reach Discord"},
+        )
+    except Exception:
+        return JSONResponse(
+            status_code=500,
+            content={"ok": False, "error": "Discord notification failed"},
+        )
+
+    if response.status_code == 429:
+        return JSONResponse(
+            status_code=429,
+            content={"ok": False, "error": "Discord rate limit exceeded"},
+        )
+
+    if not (200 <= response.status_code < 300):
+        return JSONResponse(
+            status_code=502,
+            content={
+                "ok": False,
+                "error": f"Discord returned status {response.status_code}",
+            },
+        )
+
+    return JSONResponse(status_code=200, content={"ok": True})
 
 
 # Serve static frontend files locally when running uvicorn;

@@ -17,10 +17,15 @@
   const NO_PERSON_HINT_MS = 5000; // Show camera framing hint after 5s with 0 people
   const MAX_FRAME_WIDTH = 480;    // Downscale frame width sent to backend
   const JPEG_QUALITY = 0.6;       // JPEG compression quality for /api/detect frames
+  const SNAPSHOT_WIDTH = 640;     // Snapshot width for downloads and Discord alerts
+  const SNAPSHOT_QUALITY = 0.8;   // JPEG compression quality for alert snapshots
+  const NOTIFY_TIMEOUT_MS = 9000; // Abort /api/notify if no response within 9s
   const DEFAULT_LIVE_CONFIDENCE = 0.5;
   const MAX_EVENTS = 30;          // Maximum events stored in localStorage
   const STORAGE_KEY = "safetyzone_events_v1";
   const CONF_STORAGE_KEY = "safetyzone_confidence_v1";
+  const SEND_ALERT_STORAGE_KEY = "safetyzone_send_alert_v1";
+  const AUTO_DOWNLOAD_STORAGE_KEY = "safetyzone_auto_download_v1";
 
   // Colors matching the CSS palette
   const COLOR_ALERT = "#c0392b";
@@ -40,6 +45,8 @@
   const inputVideoFile = document.getElementById("input-video-file");
   const btnCloseZone = document.getElementById("btn-close-zone");
   const btnClearZone = document.getElementById("btn-clear-zone");
+  const chkSendAlert = document.getElementById("chk-send-alert");
+  const chkAutoDownload = document.getElementById("chk-auto-download");
   const btnDownloadCsv = document.getElementById("btn-download-csv");
   const btnClearLog = document.getElementById("btn-clear-log");
   const inputConfidence = document.getElementById("input-confidence");
@@ -75,6 +82,7 @@
 
   let audioCtx = null;
   let events = [];
+  const snapshotBlobsById = new Map();
   let violationTotal = 0;
   let lastPeopleCount = 0;
   let lastInZoneCount = 0;
@@ -137,6 +145,27 @@
       localStorage.setItem(CONF_STORAGE_KEY, String(value));
     } catch (err) {
       console.warn("Could not write confidence to localStorage:", err);
+    }
+  }
+
+  function loadBooleanPref(key, defaultValue) {
+    try {
+      const raw = localStorage.getItem(key);
+      if (raw === null) return defaultValue;
+      if (raw === "true") return true;
+      if (raw === "false") return false;
+      return defaultValue;
+    } catch (err) {
+      console.warn("Could not read preference from localStorage:", err);
+      return defaultValue;
+    }
+  }
+
+  function saveBooleanPref(key, value) {
+    try {
+      localStorage.setItem(key, String(Boolean(value)));
+    } catch (err) {
+      console.warn("Could not write preference to localStorage:", err);
     }
   }
 
@@ -746,20 +775,103 @@
     }
   }
 
-  function captureThumbnailDataUrl() {
-    const thumbWidth = 320;
-    const thumbHeight = Math.max(
-      1,
-      Math.round((thumbWidth / video.videoWidth) * video.videoHeight)
-    );
-    const thumbCanvas = document.createElement("canvas");
-    thumbCanvas.width = thumbWidth;
-    thumbCanvas.height = thumbHeight;
-    const thumbCtx = thumbCanvas.getContext("2d");
+  function pad2(num) {
+    return String(num).padStart(2, "0");
+  }
 
-    thumbCtx.drawImage(video, 0, 0, thumbWidth, thumbHeight);
-    drawSceneOnContext(thumbCtx, thumbWidth, thumbHeight);
-    return thumbCanvas.toDataURL("image/jpeg", 0.6);
+  function formatTime24(date) {
+    return `${pad2(date.getHours())}:${pad2(date.getMinutes())}:${pad2(date.getSeconds())}`;
+  }
+
+  function buildSnapshotFilename(date) {
+    const yyyy = date.getFullYear();
+    const mm = pad2(date.getMonth() + 1);
+    const dd = pad2(date.getDate());
+    const hh = pad2(date.getHours());
+    const min = pad2(date.getMinutes());
+    const ss = pad2(date.getSeconds());
+    return `safetyzone_${yyyy}${mm}${dd}_${hh}${min}${ss}.jpg`;
+  }
+
+  function downloadBlob(blob, filename) {
+    const url = URL.createObjectURL(blob);
+    try {
+      const link = document.createElement("a");
+      link.href = url;
+      link.download = filename;
+      document.body.appendChild(link);
+      link.click();
+      document.body.removeChild(link);
+    } finally {
+      setTimeout(() => URL.revokeObjectURL(url), 1000);
+    }
+  }
+
+  function dataUrlToBlob(dataUrl) {
+    const parts = String(dataUrl || "").split(",");
+    if (parts.length < 2) return null;
+    const mimeMatch = parts[0].match(/:(.*?);/);
+    const mime = mimeMatch ? mimeMatch[1] : "image/jpeg";
+    const binary = atob(parts[1]);
+    const bytes = new Uint8Array(binary.length);
+    for (let i = 0; i < binary.length; i += 1) {
+      bytes[i] = binary.charCodeAt(i);
+    }
+    return new Blob([bytes], { type: mime });
+  }
+
+  async function sendDiscordAlert(blob, filename, caption) {
+    const controller = new AbortController();
+    const timeoutId = setTimeout(() => controller.abort(), NOTIFY_TIMEOUT_MS);
+    try {
+      const formData = new FormData();
+      formData.append("snapshot", blob, filename);
+      formData.append("caption", caption);
+
+      const response = await fetch("/api/notify", {
+        method: "POST",
+        body: formData,
+        signal: controller.signal,
+      });
+
+      if (!response.ok) {
+        let detail = String(response.status);
+        try {
+          const payload = await response.json();
+          if (payload && payload.error) {
+            detail = payload.error;
+          }
+        } catch {
+          // Ignore JSON parse error
+        }
+        console.warn("Alert notification failed:", detail);
+      }
+    } catch (err) {
+      console.warn("Alert notification error:", err);
+    } finally {
+      clearTimeout(timeoutId);
+    }
+  }
+
+  function drawSnapshotCanvas(width) {
+    if (!video.videoWidth || !video.videoHeight) return null;
+    const height = Math.max(
+      1,
+      Math.round((width / video.videoWidth) * video.videoHeight)
+    );
+    const canvas = document.createElement("canvas");
+    canvas.width = width;
+    canvas.height = height;
+    const ctx = canvas.getContext("2d");
+
+    ctx.drawImage(video, 0, 0, width, height);
+    drawSceneOnContext(ctx, width, height);
+    return canvas;
+  }
+
+  function captureThumbnailDataUrl() {
+    const thumbCanvas = drawSnapshotCanvas(320);
+    return thumbCanvas ? thumbCanvas.toDataURL("image/jpeg", 0.6) : "";
   }
 
   function handleViolationAlert(inZoneCount) {
@@ -769,17 +881,22 @@
     }
     lastAlertTimestamp = now;
 
-    // Record snapshot event and increment counter first, independent of audio/vibrate
-    const timestampIso = new Date(now).toISOString();
-    const timeLabel = new Date(now).toLocaleTimeString([], {
-      hour: "2-digit",
-      minute: "2-digit",
-      second: "2-digit",
-    });
+    // Record snapshot event and increment counter first, independent of audio/vibrate/notify
+    const eventDate = new Date(now);
+    const timestampIso = eventDate.toISOString();
+    const timeLabel = formatTime24(eventDate);
+    const filename = buildSnapshotFilename(eventDate);
 
     let thumbnail = "";
     try {
       thumbnail = captureThumbnailDataUrl();
+    } catch (err) {
+      console.warn("Thumbnail capture failed:", err);
+    }
+
+    let snapshotCanvas = null;
+    try {
+      snapshotCanvas = drawSnapshotCanvas(SNAPSHOT_WIDTH);
     } catch (err) {
       console.warn("Snapshot capture failed:", err);
     }
@@ -788,6 +905,7 @@
       id: `${now}`,
       timestamp: timestampIso,
       timeLabel,
+      filename,
       violations: inZoneCount,
       message:
         inZoneCount === 1
@@ -798,6 +916,12 @@
 
     violationTotal += 1;
     events = [entry, ...events].slice(0, MAX_EVENTS);
+    const activeIds = new Set(events.map((ev) => ev.id));
+    for (const storedId of snapshotBlobsById.keys()) {
+      if (!activeIds.has(storedId)) {
+        snapshotBlobsById.delete(storedId);
+      }
+    }
     saveEvents(events);
     renderEvents();
 
@@ -816,6 +940,35 @@
       }
     } catch (err) {
       console.warn("Vibration failed:", err);
+    }
+
+    // Encode high-res snapshot and run auto-download / Discord notify in the background
+    if (snapshotCanvas) {
+      const caption = `Zone violation at ${timeLabel}, violation no. ${violationTotal}`;
+      try {
+        snapshotCanvas.toBlob(
+          (blob) => {
+            if (!blob) return;
+            snapshotBlobsById.set(entry.id, blob);
+
+            if (chkAutoDownload && chkAutoDownload.checked) {
+              try {
+                downloadBlob(blob, filename);
+              } catch (err) {
+                console.warn("Auto-download failed:", err);
+              }
+            }
+
+            if (chkSendAlert && chkSendAlert.checked) {
+              sendDiscordAlert(blob, filename, caption);
+            }
+          },
+          "image/jpeg",
+          SNAPSHOT_QUALITY
+        );
+      } catch (err) {
+        console.warn("Snapshot encoding failed:", err);
+      }
     }
   }
 
@@ -853,16 +1006,37 @@
       textEl.className = "event-text";
       textEl.textContent = ev.message;
 
+      const fallbackDate = ev.timestamp ? new Date(ev.timestamp) : new Date();
+      const downloadFilename = ev.filename || buildSnapshotFilename(fallbackDate);
+      const downloadLink = document.createElement("a");
+      downloadLink.className = "event-download";
+      downloadLink.href = "#";
+      downloadLink.download = downloadFilename;
+      downloadLink.textContent = "Download";
+      downloadLink.addEventListener("click", (event) => {
+        event.preventDefault();
+        try {
+          const blob = snapshotBlobsById.get(ev.id) || dataUrlToBlob(ev.thumbnail);
+          if (blob) {
+            downloadBlob(blob, downloadFilename);
+          }
+        } catch (err) {
+          console.warn("Event snapshot download failed:", err);
+        }
+      });
+
       info.appendChild(timeEl);
       info.appendChild(textEl);
       row.appendChild(img);
       row.appendChild(info);
+      row.appendChild(downloadLink);
       eventListEl.appendChild(row);
     });
   }
 
   function clearLog() {
     events = [];
+    snapshotBlobsById.clear();
     violationTotal = 0;
     saveEvents(events);
     renderEvents();
@@ -910,6 +1084,17 @@
   btnCloseZone.addEventListener("click", closeZone);
   btnClearZone.addEventListener("click", clearZone);
 
+  if (chkSendAlert) {
+    chkSendAlert.addEventListener("change", () => {
+      saveBooleanPref(SEND_ALERT_STORAGE_KEY, chkSendAlert.checked);
+    });
+  }
+  if (chkAutoDownload) {
+    chkAutoDownload.addEventListener("change", () => {
+      saveBooleanPref(AUTO_DOWNLOAD_STORAGE_KEY, chkAutoDownload.checked);
+    });
+  }
+
   btnClearLog.addEventListener("click", clearLog);
   btnDownloadCsv.addEventListener("click", downloadCsv);
   inputConfidence.addEventListener("input", () => {
@@ -931,6 +1116,13 @@
   }
 
   // Initial load from localStorage
+  if (chkSendAlert) {
+    chkSendAlert.checked = loadBooleanPref(SEND_ALERT_STORAGE_KEY, true);
+  }
+  if (chkAutoDownload) {
+    chkAutoDownload.checked = loadBooleanPref(AUTO_DOWNLOAD_STORAGE_KEY, false);
+  }
+
   const savedConfidence = loadConfidence();
   const initialConfidence =
     savedConfidence !== null ? savedConfidence : DEFAULT_LIVE_CONFIDENCE;
