@@ -119,6 +119,47 @@ a {
   min-height: 44px;
 }
 
+.controls-speed {
+  margin-bottom: 12px;
+  min-height: 44px;
+}
+
+.select-label {
+  font-size: 0.9375rem;
+  color: var(--text);
+}
+
+.select-control {
+  appearance: none;
+  -webkit-appearance: none;
+  background-color: #2a2e33;
+  color: var(--text);
+  border: 1px solid #2f343a;
+  border-radius: 2px;
+  min-height: 44px;
+  padding: 8px 36px 8px 12px;
+  font-family: inherit;
+  font-size: 0.9375rem;
+  line-height: 1.2;
+  cursor: pointer;
+  background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='12' height='12' viewBox='0 0 12 12'%3E%3Cpath fill='%23f2a900' d='M2 4l4 4 4-4z'/%3E%3C/svg%3E");
+  background-repeat: no-repeat;
+  background-position: right 12px center;
+  background-size: 12px 12px;
+}
+
+.select-control:hover {
+  background-color: #343940;
+}
+
+.recording-actions {
+  margin-bottom: 10px;
+}
+
+.recording-actions:empty {
+  display: none;
+}
+
 .checkbox-label {
   display: inline-flex;
   align-items: center;

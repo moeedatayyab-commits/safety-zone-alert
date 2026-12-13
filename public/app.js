@@ -21,15 +21,24 @@
   const SNAPSHOT_QUALITY = 0.8;   // JPEG compression quality for alert snapshots
   const NOTIFY_TIMEOUT_MS = 9000; // Abort /api/notify if no response within 9s
   const DEFAULT_LIVE_CONFIDENCE = 0.5;
+  const LIVE_MAX_CONFIDENCE = 0.7;
+  const LIVE_CLAMPED_CONFIDENCE = 0.6;
   const MAX_EVENTS = 30;          // Maximum events stored in localStorage
   const STORAGE_KEY = "safetyzone_events_v1";
   const CONF_STORAGE_KEY = "safetyzone_confidence_v1";
   const SEND_ALERT_STORAGE_KEY = "safetyzone_send_alert_v1";
   const AUTO_DOWNLOAD_STORAGE_KEY = "safetyzone_auto_download_v1";
-  const ANALYZE_STEP_SECONDS = 0.25;  // Video time step between analysed frames (Analyze mode)
-  const ANALYZE_TIMEOUT_MS = 15000;   // Longer timeout per frame in Analyze mode
+  const ANALYSIS_SPEED_STORAGE_KEY = "safetyzone_analysis_speed_v1";
+  const RECORD_SESSION_STORAGE_KEY = "safetyzone_record_session_v1";
+  const DEFAULT_ANALYSIS_STEP_SECONDS = 0.5; // Default video time step (Analyze mode)
+  const ANALYZE_TIMEOUT_MS = 8000;    // Per-frame timeout in Analyze mode
   const ANALYZE_RETRIES = 2;          // Retries for a failed frame before it is skipped
   const EDGE_SNAP_PX = 24;            // Zone points tapped near the video edge snap to the edge
+  const RECORD_FPS = 15;              // Session recording frame rate
+  const RECORD_BITRATE = 1500000;     // Session recording bitrate (~1.5 Mbit/s)
+  const RECORD_MAX_WIDTH = 640;       // Max width of recorded composite canvas
+  const RECORD_TIMESLICE_MS = 1000;   // Collect recorded chunks every second
+  const RECORD_URL_REVOKE_MS = 30000; // Revoke object URL 30s after download
 
   // Colors matching the CSS palette
   const COLOR_ALERT = "#e5484d";
@@ -68,9 +77,13 @@
   const eventListEl = document.getElementById("event-list");
   const emptyLogEl = document.getElementById("empty-log");
   const chkAnalysisAlerts = document.getElementById("chk-analysis-alerts");
+  const chkRecordSession = document.getElementById("chk-record-session");
+  const selectAnalysisSpeed = document.getElementById("select-analysis-speed");
   const analysisProgressEl = document.getElementById("analysis-progress");
   const analysisSummaryEl = document.getElementById("analysis-summary");
   const btnDownloadSummary = document.getElementById("btn-download-summary");
+  const recordingStatusEl = document.getElementById("recording-status");
+  const btnDownloadRecording = document.getElementById("btn-download-recording");
 
   const overlayCtx = overlay.getContext("2d");
   const captureCanvas = document.createElement("canvas");
@@ -189,6 +202,32 @@
 
   // ---- Web Audio alarm (unlocked by user clicking "Start system") ----
 
+  function loadAnalysisSpeed() {
+    try {
+      const raw = localStorage.getItem(ANALYSIS_SPEED_STORAGE_KEY);
+      if (raw === null) return DEFAULT_ANALYSIS_STEP_SECONDS;
+      const num = Number(raw);
+      if (num === 0.25 || num === 0.5 || num === 1) return num;
+      return DEFAULT_ANALYSIS_STEP_SECONDS;
+    } catch {
+      return DEFAULT_ANALYSIS_STEP_SECONDS;
+    }
+  }
+
+  function saveAnalysisSpeed(value) {
+    try {
+      localStorage.setItem(ANALYSIS_SPEED_STORAGE_KEY, String(value));
+    } catch (err) {
+      console.warn("Could not save analysis speed:", err);
+    }
+  }
+
+  function getAnalysisStepSeconds() {
+    if (!selectAnalysisSpeed) return DEFAULT_ANALYSIS_STEP_SECONDS;
+    const val = Number(selectAnalysisSpeed.value);
+    return val === 0.25 || val === 0.5 || val === 1 ? val : DEFAULT_ANALYSIS_STEP_SECONDS;
+  }
+
   function unlockAudio() {
     try {
       const AudioContextClass = window.AudioContext || window.webkitAudioContext;
@@ -243,6 +282,7 @@
   // ---- Video source management ----
 
   function stopCurrentSource() {
+    stopSessionRecording();
     cancelAnalysis();
     sourceType = null;
     video.onerror = null;
@@ -342,10 +382,20 @@
     clearAnalysisOutput();
     sourceType = "camera";
 
-    // Default live camera confidence to 0.5 unless user saved another value
-    if (loadConfidence() === null) {
+    // Default live camera confidence to 0.5 unless user saved another value;
+    // clamp if saved confidence is above LIVE_MAX_CONFIDENCE.
+    const savedConf = loadConfidence();
+    if (savedConf === null) {
       inputConfidence.value = String(DEFAULT_LIVE_CONFIDENCE);
       confidenceValueEl.textContent = DEFAULT_LIVE_CONFIDENCE.toFixed(2);
+    } else if (savedConf > LIVE_MAX_CONFIDENCE) {
+      inputConfidence.value = String(LIVE_CLAMPED_CONFIDENCE);
+      confidenceValueEl.textContent = LIVE_CLAMPED_CONFIDENCE.toFixed(2);
+      saveConfidence(LIVE_CLAMPED_CONFIDENCE);
+      if (cameraHintEl) {
+        cameraHintEl.textContent = "Detection confidence lowered to 0.60 for the live camera.";
+        cameraHintEl.hidden = false;
+      }
     }
 
     try {
@@ -377,9 +427,13 @@
   }
 
   async function switchCamera() {
+    const wasRunning = systemRunning;
     facingMode = facingMode === "environment" ? "user" : "environment";
     if (currentStream) {
       await startCamera();
+      if (wasRunning && sourceType === "camera") {
+        startSessionRecording();
+      }
     } else {
       zoneHintEl.textContent =
         facingMode === "environment"
@@ -780,13 +834,15 @@
       return;
     }
 
+    const stepSeconds = getAnalysisStepSeconds();
+    const analysisStartMs = performance.now();
     let framesDone = 0;
     let failedFrames = 0;
     let apiMsTotal = 0;
     if (analysisProgressEl) analysisProgressEl.hidden = false;
     wasInZone = false;
 
-    for (let t = 0; t <= duration && !isStale(); t += ANALYZE_STEP_SECONDS) {
+    for (let t = 0; t <= duration && !isStale(); t += stepSeconds) {
       const frameTime = Math.min(t, Math.max(0, duration - 0.05));
       await seekTo(frameTime);
       if (isStale()) break;
@@ -821,9 +877,19 @@
         ok: Boolean(data),
       });
       if (analysisProgressEl) {
+        const fraction = duration > 0 ? Math.min(1, frameTime / duration) : 0;
+        const elapsedSec = (performance.now() - analysisStartMs) / 1000;
+        let etaPart = "";
+        if (fraction > 0.02 && fraction < 1) {
+          const remainingSec = Math.max(
+            0,
+            Math.round((elapsedSec / fraction) * (1 - fraction))
+          );
+          etaPart = `, about ${remainingSec} s left`;
+        }
         analysisProgressEl.textContent =
           `Analyzed ${frameTime.toFixed(1)} s of ${duration.toFixed(1)} s ` +
-          `(${framesDone} frames, ${failedFrames} failed)`;
+          `(${framesDone} frames, ${failedFrames} failed${etaPart})`;
       }
       updateDebugLine();
     }
@@ -836,7 +902,7 @@
       status: stopped ? "stopped by user" : "completed",
       video_length_s: duration.toFixed(1),
       analysed_until_s: lastRow ? lastRow.t.toFixed(1) : "0.0",
-      step_s: ANALYZE_STEP_SECONDS,
+      step_s: stepSeconds,
       confidence: inputConfidence.value,
       frames_analysed: framesDone,
       frames_failed: failedFrames,
@@ -848,7 +914,7 @@
       analysisSummaryEl.textContent =
         `Analysis ${analysisSummary.status}\n` +
         `Video length: ${analysisSummary.video_length_s} s (analysed until ${analysisSummary.analysed_until_s} s)\n` +
-        `Frames analysed: ${framesDone}, failed: ${failedFrames} (every ${ANALYZE_STEP_SECONDS} s)\n` +
+        `Frames analysed: ${framesDone}, failed: ${failedFrames} (every ${stepSeconds} s)\n` +
         `Confidence: ${analysisSummary.confidence}\n` +
         `Violations: ${analysisSummary.violations}` +
         (analysisViolationTimes.length ? ` at video time ${analysisSummary.violation_times_s} s` : "") +
@@ -964,6 +1030,10 @@
     btnStartSystem.classList.add("is-active");
     updateDebugLine();
 
+    if (sourceType === "camera") {
+      startSessionRecording();
+    }
+
     ensureDetectionLoop();
   }
 
@@ -972,6 +1042,7 @@
     systemRunning = false;
     btnStartSystem.textContent = "Start system";
     btnStartSystem.classList.remove("is-active");
+    stopSessionRecording();
     updateDebugLine();
   }
 
@@ -1417,6 +1488,237 @@
   btnUploadVideo.addEventListener("click", () => inputVideoFile.click());
   inputVideoFile.addEventListener("change", handleVideoUpload);
 
+  // ---- Session recording (live camera only) ----
+
+  let mediaRecorder = null;
+  let recordedChunks = [];
+  let recordCanvas = null;
+  let recordCtx = null;
+  let recordDrawTimer = null;
+  let recordStatusTimer = null;
+  let recordStartMs = 0;
+  let recordMimeType = "video/webm";
+  let lastRecordingBlob = null;
+  let lastRecordingFilename = "";
+
+  function getSupportedRecordMimeType() {
+    if (typeof MediaRecorder === "undefined" || typeof MediaRecorder.isTypeSupported !== "function") {
+      return "";
+    }
+    const candidates = [
+      "video/webm;codecs=vp9",
+      "video/webm;codecs=vp8",
+      "video/webm",
+      "video/mp4",
+    ];
+    for (const type of candidates) {
+      try {
+        if (MediaRecorder.isTypeSupported(type)) return type;
+      } catch {
+        // Ignore unsupported check errors
+      }
+    }
+    return "";
+  }
+
+  function buildRecordingFilename(date, mimeType) {
+    const y = date.getFullYear();
+    const m = pad2(date.getMonth() + 1);
+    const d = pad2(date.getDate());
+    const hh = pad2(date.getHours());
+    const mm = pad2(date.getMinutes());
+    const ss = pad2(date.getSeconds());
+    const ext = mimeType && mimeType.includes("mp4") ? "mp4" : "webm";
+    return `safetyzone_session_${y}${m}${d}_${hh}${mm}${ss}.${ext}`;
+  }
+
+  function formatDurationMmSs(ms) {
+    const totalSec = Math.max(0, Math.floor(ms / 1000));
+    const mins = Math.floor(totalSec / 60);
+    const secs = totalSec % 60;
+    return `${pad2(mins)}:${pad2(secs)}`;
+  }
+
+  function triggerRecordingDownload(blob, filename) {
+    try {
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement("a");
+      a.href = url;
+      a.download = filename;
+      document.body.appendChild(a);
+      a.click();
+      document.body.removeChild(a);
+      setTimeout(() => {
+        try {
+          URL.revokeObjectURL(url);
+        } catch {
+          // Ignore revoke errors
+        }
+      }, RECORD_URL_REVOKE_MS);
+    } catch (err) {
+      console.warn("Could not trigger recording download:", err);
+    }
+  }
+
+  function drawRecordingFrame() {
+    if (!recordCanvas || !recordCtx || !video.videoWidth || !video.videoHeight) return;
+    try {
+      const w = recordCanvas.width;
+      const h = recordCanvas.height;
+      recordCtx.drawImage(video, 0, 0, w, h);
+      drawSceneOnContext(recordCtx, w, h);
+
+      // Top-left status bar: SAFE/ALERT, clock time, violation count
+      const barText = `${latestAlert ? "ALERT" : "SAFE"}  ${formatTime24(new Date())}  Violations: ${violationTotal}`;
+      recordCtx.font = "600 13px system-ui, 'Segoe UI', Arial, sans-serif";
+      const textWidth = recordCtx.measureText(barText).width;
+      recordCtx.fillStyle = "rgba(18, 20, 22, 0.85)";
+      recordCtx.fillRect(8, 8, textWidth + 16, 26);
+
+      recordCtx.fillStyle = latestAlert ? COLOR_ALERT : "#3fb27f";
+      recordCtx.fillText(latestAlert ? "ALERT" : "SAFE", 16, 25);
+      const statusWidth = recordCtx.measureText(latestAlert ? "ALERT" : "SAFE").width;
+      recordCtx.fillStyle = COLOR_TEXT_LIGHT;
+      recordCtx.fillText(
+        `  ${formatTime24(new Date())}  Violations: ${violationTotal}`,
+        16 + statusWidth,
+        25
+      );
+
+      // 6px red border while alert is active
+      if (latestAlert) {
+        recordCtx.strokeStyle = COLOR_ALERT;
+        recordCtx.lineWidth = 6;
+        recordCtx.strokeRect(3, 3, w - 6, h - 6);
+      }
+    } catch (err) {
+      console.warn("Recording frame draw error:", err);
+    }
+  }
+
+  function startSessionRecording() {
+    try {
+      if (chkRecordSession && !chkRecordSession.checked) return;
+      if (sourceType !== "camera" || !video.videoWidth || !video.videoHeight) return;
+      if (mediaRecorder && mediaRecorder.state === "recording") return;
+
+      if (!recordCanvas) {
+        recordCanvas = document.createElement("canvas");
+        recordCtx = recordCanvas.getContext("2d");
+      }
+
+      if (
+        typeof MediaRecorder === "undefined" ||
+        typeof recordCanvas.captureStream !== "function"
+      ) {
+        if (recordingStatusEl) {
+          recordingStatusEl.textContent = "Recording is not supported in this browser.";
+          recordingStatusEl.hidden = false;
+        }
+        return;
+      }
+
+      const scale = Math.min(1, RECORD_MAX_WIDTH / video.videoWidth);
+      recordCanvas.width = Math.round(video.videoWidth * scale);
+      recordCanvas.height = Math.round(video.videoHeight * scale);
+
+      drawRecordingFrame();
+      const stream = recordCanvas.captureStream(RECORD_FPS);
+      recordMimeType = getSupportedRecordMimeType();
+      const options = { videoBitsPerSecond: RECORD_BITRATE };
+      if (recordMimeType) options.mimeType = recordMimeType;
+
+      recordedChunks = [];
+      mediaRecorder = new MediaRecorder(stream, options);
+      const activeMime = mediaRecorder.mimeType || recordMimeType || "video/webm";
+
+      mediaRecorder.ondataavailable = (event) => {
+        if (event.data && event.data.size > 0) {
+          recordedChunks.push(event.data);
+        }
+      };
+
+      mediaRecorder.onstop = () => {
+        try {
+          if (recordedChunks.length > 0) {
+            const blob = new Blob(recordedChunks, { type: activeMime });
+            const filename = buildRecordingFilename(new Date(), activeMime);
+            lastRecordingBlob = blob;
+            lastRecordingFilename = filename;
+            triggerRecordingDownload(blob, filename);
+            const sizeMb = (blob.size / (1024 * 1024)).toFixed(2);
+            if (recordingStatusEl) {
+              recordingStatusEl.textContent =
+                `Session video saved: ${filename} (${sizeMb} MB). ` +
+                "If it did not download, press Download session video.";
+              recordingStatusEl.hidden = false;
+            }
+            if (btnDownloadRecording) btnDownloadRecording.hidden = false;
+          }
+        } catch (err) {
+          console.warn("Error finalizing recording:", err);
+        } finally {
+          recordedChunks = [];
+        }
+      };
+
+      mediaRecorder.start(RECORD_TIMESLICE_MS);
+      recordStartMs = Date.now();
+
+      if (recordDrawTimer) clearInterval(recordDrawTimer);
+      recordDrawTimer = setInterval(drawRecordingFrame, Math.round(1000 / RECORD_FPS));
+
+      if (recordStatusTimer) clearInterval(recordStatusTimer);
+      if (recordingStatusEl) {
+        recordingStatusEl.textContent = "Recording session video 00:00";
+        recordingStatusEl.hidden = false;
+      }
+      recordStatusTimer = setInterval(() => {
+        if (recordingStatusEl && mediaRecorder && mediaRecorder.state === "recording") {
+          recordingStatusEl.textContent =
+            `Recording session video ${formatDurationMmSs(Date.now() - recordStartMs)}`;
+        }
+      }, 1000);
+    } catch (err) {
+      console.warn("Could not start session recording:", err);
+      if (recordingStatusEl) {
+        recordingStatusEl.textContent = "Recording is not supported in this browser.";
+        recordingStatusEl.hidden = false;
+      }
+    }
+  }
+
+  function stopSessionRecording() {
+    try {
+      if (recordDrawTimer) {
+        clearInterval(recordDrawTimer);
+        recordDrawTimer = null;
+      }
+      if (recordStatusTimer) {
+        clearInterval(recordStatusTimer);
+        recordStatusTimer = null;
+      }
+      if (mediaRecorder && mediaRecorder.state !== "inactive") {
+        mediaRecorder.stop();
+      }
+    } catch (err) {
+      console.warn("Error stopping session recording:", err);
+    }
+  }
+
+  function downloadLastRecording() {
+    if (lastRecordingBlob && lastRecordingFilename) {
+      triggerRecordingDownload(lastRecordingBlob, lastRecordingFilename);
+    }
+  }
+
+  window.addEventListener("beforeunload", (event) => {
+    if (mediaRecorder && mediaRecorder.state === "recording") {
+      event.preventDefault();
+      event.returnValue = "";
+    }
+  });
+
   btnCloseZone.addEventListener("click", closeZone);
   btnClearZone.addEventListener("click", clearZone);
 
@@ -1429,6 +1731,19 @@
     chkAutoDownload.addEventListener("change", () => {
       saveBooleanPref(AUTO_DOWNLOAD_STORAGE_KEY, chkAutoDownload.checked);
     });
+  }
+  if (chkRecordSession) {
+    chkRecordSession.addEventListener("change", () => {
+      saveBooleanPref(RECORD_SESSION_STORAGE_KEY, chkRecordSession.checked);
+    });
+  }
+  if (selectAnalysisSpeed) {
+    selectAnalysisSpeed.addEventListener("change", () => {
+      saveAnalysisSpeed(getAnalysisStepSeconds());
+    });
+  }
+  if (btnDownloadRecording) {
+    btnDownloadRecording.addEventListener("click", downloadLastRecording);
   }
 
   btnClearLog.addEventListener("click", clearLog);
@@ -1458,6 +1773,12 @@
   }
   if (chkAutoDownload) {
     chkAutoDownload.checked = loadBooleanPref(AUTO_DOWNLOAD_STORAGE_KEY, false);
+  }
+  if (chkRecordSession) {
+    chkRecordSession.checked = loadBooleanPref(RECORD_SESSION_STORAGE_KEY, true);
+  }
+  if (selectAnalysisSpeed) {
+    selectAnalysisSpeed.value = String(loadAnalysisSpeed());
   }
 
   const savedConfidence = loadConfidence();
