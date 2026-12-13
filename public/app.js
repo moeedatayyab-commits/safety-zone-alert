@@ -20,6 +20,7 @@
   const SNAPSHOT_WIDTH = 640;     // Snapshot width for downloads and Discord alerts
   const SNAPSHOT_QUALITY = 0.8;   // JPEG compression quality for alert snapshots
   const NOTIFY_TIMEOUT_MS = 9000; // Abort /api/notify if no response within 9s
+  const NOTIFY_RETRY_DELAY_MS = 1500; // Retry /api/notify once after 1.5s on network/5xx error
   const DEFAULT_LIVE_CONFIDENCE = 0.5;
   const LIVE_MAX_CONFIDENCE = 0.7;
   const LIVE_CLAMPED_CONFIDENCE = 0.6;
@@ -61,6 +62,8 @@
   const btnCloseZone = document.getElementById("btn-close-zone");
   const btnClearZone = document.getElementById("btn-clear-zone");
   const chkSendAlert = document.getElementById("chk-send-alert");
+  const sendAlertHintEl = document.getElementById("send-alert-hint");
+  const btnTestAlert = document.getElementById("btn-test-alert");
   const chkAutoDownload = document.getElementById("chk-auto-download");
   const btnDownloadCsv = document.getElementById("btn-download-csv");
   const btnClearLog = document.getElementById("btn-clear-log");
@@ -111,6 +114,7 @@
   let lastInZoneCount = 0;
   let lastAlertFlag = false;
   let lastApiMs = 0;
+  let lastDiscordStatus = "no alert sent yet";
   let cameraActive = false;
   let consecutiveMisses = 0;
   let lastValidBoxes = [];
@@ -301,6 +305,7 @@
     viewport.classList.remove("has-video");
     resetDetectionState();
     updateDebugLine();
+    updateSendAlertHint();
   }
 
   function resetDetectionState() {
@@ -486,6 +491,7 @@
     placeholder.classList.add("hidden");
     zoneHintEl.textContent = "Loading video...";
     updateDebugLine();
+    updateSendAlertHint();
     // Allow re-uploading the same file later if desired
     event.target.value = "";
   }
@@ -658,6 +664,16 @@
     drawOverlay();
   }
 
+  function setDiscordStatus(status) {
+    lastDiscordStatus = status;
+    updateDebugLine();
+    updateSendAlertHint();
+    const firstStatusEl = eventListEl ? eventListEl.querySelector(".event-discord-status") : null;
+    if (firstStatusEl) {
+      firstStatusEl.textContent = `Discord: ${lastDiscordStatus}`;
+    }
+  }
+
   function updateDebugLine() {
     if (!debugLineEl) return;
     const zoneState = zoneClosed ? "closed" : "open";
@@ -672,7 +688,8 @@
       `In zone: ${lastInZoneCount} | ` +
       `Last alert flag: ${lastAlertFlag} | ` +
       `Last API ms: ${lastApiMs} | ` +
-      `Source: ${sourceLabel}${videoTimeLabel}`;
+      `Source: ${sourceLabel}${videoTimeLabel} | ` +
+      `Discord: ${lastDiscordStatus}`;
   }
 
   function updateZoneUI() {
@@ -693,6 +710,7 @@
       zoneHintEl.textContent = "Tap on video to mark zone points.";
     }
     updateDebugLine();
+    updateSendAlertHint();
   }
 
   // ---- Analyze mode (uploaded videos): frame by frame, no frame is skipped ----
@@ -892,6 +910,7 @@
           `(${framesDone} frames, ${failedFrames} failed${etaPart})`;
       }
       updateDebugLine();
+    updateSendAlertHint();
     }
 
     if (runId !== analysisRunId) return; // cancelled by a new source: no summary
@@ -931,6 +950,7 @@
     stopSystem();
     updateStatusUI(false);
     updateDebugLine();
+    updateSendAlertHint();
   }
 
   function downloadSummaryCsv() {
@@ -973,6 +993,7 @@
     updateStatusUI(latestAlert);
     updateNoPersonHint();
     updateDebugLine();
+    updateSendAlertHint();
 
     if (latestAlert) {
       if (!wasInZone) {
@@ -1019,6 +1040,7 @@
       btnStartSystem.textContent = "Stop system";
       btnStartSystem.classList.add("is-active");
       updateDebugLine();
+    updateSendAlertHint();
       startAnalysis();
       return;
     }
@@ -1029,6 +1051,7 @@
     btnStartSystem.textContent = "Stop system";
     btnStartSystem.classList.add("is-active");
     updateDebugLine();
+    updateSendAlertHint();
 
     if (sourceType === "camera") {
       startSessionRecording();
@@ -1044,6 +1067,7 @@
     btnStartSystem.classList.remove("is-active");
     stopSessionRecording();
     updateDebugLine();
+    updateSendAlertHint();
   }
 
   async function runDetectionTick() {
@@ -1147,6 +1171,7 @@
     updateStatusUI(latestAlert);
     updateNoPersonHint();
     updateDebugLine();
+    updateSendAlertHint();
   }
 
   function updateStatusUI(isAlert) {
@@ -1208,7 +1233,7 @@
     return new Blob([bytes], { type: mime });
   }
 
-  async function sendDiscordAlert(blob, filename, caption) {
+  async function postNotifyOnce(blob, filename, caption) {
     const controller = new AbortController();
     const timeoutId = setTimeout(() => controller.abort(), NOTIFY_TIMEOUT_MS);
     try {
@@ -1222,22 +1247,44 @@
         signal: controller.signal,
       });
 
-      if (!response.ok) {
-        let detail = String(response.status);
-        try {
-          const payload = await response.json();
-          if (payload && payload.error) {
-            detail = payload.error;
-          }
-        } catch {
-          // Ignore JSON parse error
-        }
-        console.warn("Alert notification failed:", detail);
+      if (response.ok) {
+        return { ok: true, retryable: false, statusText: `sent at ${formatTime24(new Date())}` };
       }
+
+      let detail = response.statusText || "error";
+      try {
+        const payload = await response.json();
+        if (payload && payload.error) {
+          detail = payload.error;
+        }
+      } catch {
+        // Ignore JSON parse error
+      }
+      return {
+        ok: false,
+        retryable: response.status >= 500,
+        statusText: `FAILED (${response.status}: ${detail})`,
+      };
     } catch (err) {
-      console.warn("Alert notification error:", err);
+      if (err && err.name === "AbortError") {
+        return { ok: false, retryable: true, statusText: "FAILED (timeout)" };
+      }
+      return { ok: false, retryable: true, statusText: "FAILED (network error)" };
     } finally {
       clearTimeout(timeoutId);
+    }
+  }
+
+  async function sendDiscordAlert(blob, filename, caption) {
+    setDiscordStatus("sending...");
+    let result = await postNotifyOnce(blob, filename, caption);
+    if (!result.ok && result.retryable) {
+      await sleep(NOTIFY_RETRY_DELAY_MS);
+      result = await postNotifyOnce(blob, filename, caption);
+    }
+    setDiscordStatus(result.statusText);
+    if (!result.ok) {
+      console.warn("Alert notification failed:", result.statusText);
     }
   }
 
@@ -1344,33 +1391,55 @@
       console.warn("Vibration failed:", err);
     }
 
-    // Encode high-res snapshot and run auto-download / Discord notify in the background
+    // Encode high-res snapshot and run Discord notify BEFORE auto-download
+    const caption = `Zone violation at ${timeLabel}, violation no. ${violationTotal}`;
+    const processSnapshotBlob = (blob) => {
+      let finalBlob = blob;
+      if (!finalBlob && thumbnail) {
+        try {
+          finalBlob = dataUrlToBlob(thumbnail);
+        } catch (err) {
+          console.warn("Thumbnail fallback failed:", err);
+        }
+      }
+      if (!finalBlob) return;
+
+      snapshotBlobsById.set(entry.id, finalBlob);
+
+      if (allowExtras) {
+        if (chkSendAlert && chkSendAlert.checked) {
+          try {
+            sendDiscordAlert(finalBlob, filename, caption);
+          } catch (err) {
+            console.warn("Discord send failed:", err);
+          }
+        } else {
+          setDiscordStatus("NOT sent: Send alert is unticked");
+        }
+      }
+
+      if (allowExtras && chkAutoDownload && chkAutoDownload.checked) {
+        try {
+          downloadBlob(finalBlob, filename);
+        } catch (err) {
+          console.warn("Auto-download failed:", err);
+        }
+      }
+    };
+
     if (snapshotCanvas) {
-      const caption = `Zone violation at ${timeLabel}, violation no. ${violationTotal}`;
       try {
         snapshotCanvas.toBlob(
-          (blob) => {
-            if (!blob) return;
-            snapshotBlobsById.set(entry.id, blob);
-
-            if (allowExtras && chkAutoDownload && chkAutoDownload.checked) {
-              try {
-                downloadBlob(blob, filename);
-              } catch (err) {
-                console.warn("Auto-download failed:", err);
-              }
-            }
-
-            if (allowExtras && chkSendAlert && chkSendAlert.checked) {
-              sendDiscordAlert(blob, filename, caption);
-            }
-          },
+          (blob) => processSnapshotBlob(blob),
           "image/jpeg",
           SNAPSHOT_QUALITY
         );
       } catch (err) {
         console.warn("Snapshot encoding failed:", err);
+        processSnapshotBlob(null);
       }
+    } else {
+      processSnapshotBlob(null);
     }
   }
 
@@ -1388,7 +1457,7 @@
       return;
     }
 
-    events.forEach((ev) => {
+    events.forEach((ev, index) => {
       const row = document.createElement("div");
       row.className = "event-row";
 
@@ -1433,6 +1502,12 @@
 
       info.appendChild(timeEl);
       info.appendChild(textEl);
+      if (index === 0) {
+        const discordEl = document.createElement("div");
+        discordEl.className = "event-discord-status";
+        discordEl.textContent = `Discord: ${lastDiscordStatus}`;
+        info.appendChild(discordEl);
+      }
       row.appendChild(img);
       row.appendChild(info);
       row.appendChild(downloadLink);
@@ -1722,10 +1797,59 @@
   btnCloseZone.addEventListener("click", closeZone);
   btnClearZone.addEventListener("click", clearZone);
 
+  function updateSendAlertHint() {
+    if (!sendAlertHintEl) return;
+    const showHint =
+      sourceType === "camera" &&
+      systemRunning &&
+      Boolean(chkSendAlert && !chkSendAlert.checked);
+    sendAlertHintEl.hidden = !showHint;
+  }
+
+  function sendTestAlert() {
+    if (!video.videoWidth || !video.videoHeight) {
+      setDiscordStatus("FAILED (no active video frame)");
+      return;
+    }
+    const now = new Date();
+    const caption = `Test alert from Safety Zone at ${formatTime24(now)}`;
+    const filename = buildSnapshotFilename(now);
+    const canvas = drawSnapshotCanvas(SNAPSHOT_WIDTH);
+    if (!canvas) {
+      setDiscordStatus("FAILED (could not capture frame)");
+      return;
+    }
+    const sendBlob = (blob) => {
+      let finalBlob = blob;
+      if (!finalBlob) {
+        try {
+          finalBlob = dataUrlToBlob(canvas.toDataURL("image/jpeg", SNAPSHOT_QUALITY));
+        } catch (err) {
+          console.warn("Test alert fallback failed:", err);
+        }
+      }
+      if (!finalBlob) {
+        setDiscordStatus("FAILED (could not encode frame)");
+        return;
+      }
+      sendDiscordAlert(finalBlob, filename, caption);
+    };
+    try {
+      canvas.toBlob((blob) => sendBlob(blob), "image/jpeg", SNAPSHOT_QUALITY);
+    } catch (err) {
+      console.warn("Test alert toBlob failed:", err);
+      sendBlob(null);
+    }
+  }
+
   if (chkSendAlert) {
     chkSendAlert.addEventListener("change", () => {
       saveBooleanPref(SEND_ALERT_STORAGE_KEY, chkSendAlert.checked);
+      updateSendAlertHint();
     });
+  }
+  if (btnTestAlert) {
+    btnTestAlert.addEventListener("click", sendTestAlert);
   }
   if (chkAutoDownload) {
     chkAutoDownload.addEventListener("change", () => {
@@ -1768,9 +1892,10 @@
   }
 
   // Initial load from localStorage
-  if (chkSendAlert) {
-    chkSendAlert.checked = loadBooleanPref(SEND_ALERT_STORAGE_KEY, true);
-  }
+    if (chkSendAlert) {
+      chkSendAlert.checked = loadBooleanPref(SEND_ALERT_STORAGE_KEY, true);
+    }
+    updateSendAlertHint();
   if (chkAutoDownload) {
     chkAutoDownload.checked = loadBooleanPref(AUTO_DOWNLOAD_STORAGE_KEY, false);
   }

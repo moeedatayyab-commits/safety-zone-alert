@@ -160,6 +160,16 @@ a {
   display: none;
 }
 
+.hint-amber {
+  color: var(--accent);
+}
+
+.event-discord-status {
+  font-size: 0.75rem;
+  color: var(--muted-text);
+  margin-top: 2px;
+}
+
 .checkbox-label {
   display: inline-flex;
   align-items: center;
