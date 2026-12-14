@@ -564,3 +564,56 @@ input[type="range"]::-moz-range-thumb {
 .analysis-actions {
   margin-top: 10px;
 }
+
+
+.enroll-panel {
+  border: 1px solid var(--border);
+  border-radius: 2px;
+  background-color: var(--bg);
+  padding: 10px 12px;
+  margin-bottom: 10px;
+}
+
+.enroll-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-bottom: 8px;
+}
+
+.enroll-title {
+  font-size: 0.875rem;
+  color: var(--text);
+}
+
+.enroll-badge {
+  font-size: 0.75rem;
+  color: var(--accent-text);
+  background-color: var(--accent);
+  padding: 2px 6px;
+  border-radius: 2px;
+}
+
+.enroll-consent {
+  margin-bottom: 8px;
+  font-size: 0.8125rem;
+  color: var(--muted-text);
+}
+
+.enroll-controls {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  align-items: center;
+}
+
+.text-input {
+  background-color: var(--surface);
+  color: var(--text);
+  border: 1px solid var(--border);
+  border-radius: 2px;
+  padding: 6px 8px;
+  font-size: 0.875rem;
+  min-width: 160px;
+}

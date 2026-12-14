@@ -66,6 +66,23 @@
         </select>
       </div>
 
+      <div class="enroll-panel" id="enroll-panel">
+        <div class="enroll-header">
+          <span class="enroll-title">Authorized person</span>
+          <span class="enroll-badge" id="enroll-badge" hidden>OWNER-001</span>
+        </div>
+        <label class="checkbox-label enroll-consent" for="chk-face-consent">
+          <input type="checkbox" id="chk-face-consent">
+          I consent to saving my face embedding in this browser only (localStorage).
+        </label>
+        <div class="enroll-controls">
+          <input type="text" id="input-owner-name" class="text-input" placeholder="Your name (e.g. Alex)" maxlength="32">
+          <button type="button" class="btn-primary" id="btn-enroll-face" disabled>Enroll my face</button>
+          <button type="button" id="btn-delete-face" hidden>Delete my face data</button>
+        </div>
+        <p class="hint-line" id="enroll-status" hidden></p>
+      </div>
+
       <div class="viewport" id="viewport">
         <video id="video" playsinline webkit-playsinline muted preload="auto"></video>
         <canvas id="overlay"></canvas>

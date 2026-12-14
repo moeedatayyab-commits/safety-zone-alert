@@ -16,6 +16,13 @@
   const MAX_MISS_FRAMES = 2;      // Keep boxes/presence for up to 2 missed responses
   const NO_PERSON_HINT_MS = 5000; // Show camera framing hint after 5s with 0 people
   const MAX_FRAME_WIDTH = 480;    // Downscale frame width sent to backend
+  const ENROLLED_FRAME_WIDTH = 640; // Frame width when owner face is enrolled
+  const UNVERIFIED_GRACE_MS = 4000; // Wait 4s on no_face before alerting as unverified
+  const UNKNOWN_CONFIRM_COUNT = 2;  // Consecutive unknown responses before alerting
+  const TRACK_IOU_THRESHOLD = 0.3;  // Minimum IoU to match a person across frames
+  const OVERLAP_RESET_IOU = 0.45;   // Drop owner identity if two boxes overlap heavily
+  const OWNER_ID = "OWNER-001";
+  const ENROLL_STORAGE_KEY = "safetyzone_owner_face_v1";
   const JPEG_QUALITY = 0.6;       // JPEG compression quality for /api/detect frames
   const SNAPSHOT_WIDTH = 640;     // Snapshot width for downloads and Discord alerts
   const SNAPSHOT_QUALITY = 0.8;   // JPEG compression quality for alert snapshots
@@ -45,6 +52,7 @@
   const COLOR_ALERT = "#e5484d";
   const COLOR_ZONE_FILL = "rgba(229, 72, 77, 0.25)";
   const COLOR_BOX_SAFE = "#f2a900";
+  const COLOR_BOX_OWNER = "#3fb27f";
   const COLOR_TEXT_DARK = "#121416";
   const COLOR_TEXT_LIGHT = "#ece9e2";
 
@@ -85,6 +93,12 @@
   const analysisProgressEl = document.getElementById("analysis-progress");
   const analysisSummaryEl = document.getElementById("analysis-summary");
   const btnDownloadSummary = document.getElementById("btn-download-summary");
+  const chkFaceConsent = document.getElementById("chk-face-consent");
+  const inputOwnerName = document.getElementById("input-owner-name");
+  const btnEnrollFace = document.getElementById("btn-enroll-face");
+  const btnDeleteFace = document.getElementById("btn-delete-face");
+  const enrollBadgeEl = document.getElementById("enroll-badge");
+  const enrollStatusEl = document.getElementById("enroll-status");
   const recordingStatusEl = document.getElementById("recording-status");
   const btnDownloadRecording = document.getElementById("btn-download-recording");
 
@@ -559,24 +573,44 @@
       const y1 = box.y1 * height;
       const boxW = (box.x2 - box.x1) * width;
       const boxH = (box.y2 - box.y1) * height;
-      const color = box.in_zone ? COLOR_ALERT : COLOR_BOX_SAFE;
+      const isOwner = isOwnerEnrolled() && box._identity === "owner";
+      const color = isOwner
+        ? COLOR_BOX_OWNER
+        : box.in_zone
+        ? COLOR_ALERT
+        : COLOR_BOX_SAFE;
 
       ctx.save();
       ctx.strokeStyle = color;
-      ctx.lineWidth = box.in_zone ? 2.5 : 1.5;
+      ctx.lineWidth = box.in_zone && !isOwner ? 2.5 : 1.5;
       ctx.strokeRect(x1, y1, boxW, boxH);
 
       // Label tag
-      const label = box.in_zone
+      let label = box.in_zone
         ? `person ${Math.round(box.confidence * 100)}% IN ZONE`
         : `person ${Math.round(box.confidence * 100)}%`;
+      if (isOwnerEnrolled()) {
+        if (isOwner) {
+          label = `Safe: ${ownerProfile.name}`;
+        } else if (box.in_zone && box._identity === "checking") {
+          label = "Checking...";
+        } else if (box.in_zone && box._identity === "unknown") {
+          label = "Unknown person IN ZONE";
+        } else if (box.in_zone && box._identity === "unverified") {
+          label = "Unverified person IN ZONE";
+        }
+      }
       ctx.font = "12px system-ui, Segoe UI, Arial, sans-serif";
       const textWidth = ctx.measureText(label).width;
       const tagY = Math.max(16, y1);
 
-      ctx.fillStyle = box.in_zone ? COLOR_ALERT : COLOR_TEXT_DARK;
+      ctx.fillStyle = isOwner
+        ? COLOR_BOX_OWNER
+        : box.in_zone
+        ? COLOR_ALERT
+        : COLOR_TEXT_DARK;
       ctx.fillRect(x1, tagY - 16, textWidth + 8, 16);
-      ctx.fillStyle = COLOR_TEXT_LIGHT;
+      ctx.fillStyle = isOwner ? COLOR_TEXT_DARK : COLOR_TEXT_LIGHT;
       ctx.fillText(label, x1 + 4, tagY - 4);
 
       // Bottom-center point used for polygon test
@@ -681,6 +715,9 @@
     const sourceLabel = sourceType === "video" ? "video" : sourceType === "camera" ? "camera" : "none";
     const videoTimeLabel =
       sourceType === "video" ? ` | Video time: ${(video.currentTime || 0).toFixed(1)} s` : "";
+    const faceDebugLabel = isOwnerEnrolled()
+      ? ` | Face: ${lastFaceDebugStatus} (${lastFaceDebugSim.toFixed(3)})`
+      : "";
     debugLineEl.textContent =
       `Zone: ${zoneState} (${zonePoints.length} points) | ` +
       `System: ${systemState} | ` +
@@ -689,7 +726,7 @@
       `Last alert flag: ${lastAlertFlag} | ` +
       `Last API ms: ${lastApiMs} | ` +
       `Source: ${sourceLabel}${videoTimeLabel} | ` +
-      `Discord: ${lastDiscordStatus}`;
+      `Discord: ${lastDiscordStatus}${faceDebugLabel}`;
   }
 
   function updateZoneUI() {
@@ -783,7 +820,8 @@
     const controller = new AbortController();
     const timeoutId = setTimeout(() => controller.abort(), timeoutMs);
     try {
-      const targetWidth = Math.min(MAX_FRAME_WIDTH, video.videoWidth);
+      const maxW = isOwnerEnrolled() ? ENROLLED_FRAME_WIDTH : MAX_FRAME_WIDTH;
+      const targetWidth = Math.min(maxW, video.videoWidth);
       const targetHeight = Math.max(
         1,
         Math.round((targetWidth / video.videoWidth) * video.videoHeight)
@@ -799,6 +837,9 @@
       formData.append("file", blob, "frame.jpg");
       formData.append("zone", JSON.stringify(zonePoints));
       formData.append("confidence", inputConfidence.value);
+      if (isOwnerEnrolled()) {
+        formData.append("embeddings", JSON.stringify(ownerProfile.embeddings));
+      }
       const response = await fetch("/api/detect", {
         method: "POST",
         body: formData,
@@ -960,10 +1001,10 @@
       lines.push(`${escapeCsvCell(key)},${escapeCsvCell(value)}`);
     });
     lines.push("");
-    lines.push("video_time_s,people,in_zone,alert,api_ms,frame_ok");
+    lines.push("video_time_s,people,in_zone,alert,api_ms,frame_ok,person_type");
     analysisLog.forEach((row) => {
       lines.push(
-        [row.t.toFixed(2), row.people, row.inZone, row.alert, row.apiMs, row.ok].join(",")
+        [row.t.toFixed(2), row.people, row.inZone, row.alert, row.apiMs, row.ok, row.personType || "person"].join(",")
       );
     });
     const blob = new Blob([lines.join("\n")], { type: "text/csv;charset=utf-8;" });
@@ -982,6 +1023,30 @@
       lastValidAlert = rawAlert;
     } else {
       applyMissTolerance();
+    }
+
+    if (isOwnerEnrolled()) {
+      const { anyAlert, alertsToTrigger, debugStatus, debugSim } = updateTrackedPeople(latestBoxes);
+      lastFaceDebugStatus = debugStatus;
+      lastFaceDebugSim = debugSim;
+      latestAlert = anyAlert;
+      const effectiveInZoneCount = latestBoxes.filter(
+        (b) => Boolean(b.in_zone) && b._identity !== "owner"
+      ).length;
+      lastPeopleCount = latestBoxes.length;
+      lastInZoneCount = effectiveInZoneCount;
+      lastAlertFlag = latestAlert;
+
+      drawOverlay();
+      updateStatusUI(latestAlert);
+      updateNoPersonHint();
+      updateDebugLine();
+      updateSendAlertHint();
+
+      alertsToTrigger.forEach((item) => {
+        handleViolationAlert(1, item.caption, item.personType);
+      });
+      return;
     }
 
     const effectiveInZoneCount = latestBoxes.filter((b) => Boolean(b.in_zone)).length;
@@ -1098,7 +1163,8 @@
     const timeoutId = setTimeout(() => controller.abort(), API_TIMEOUT_MS);
 
     try {
-      const targetWidth = Math.min(MAX_FRAME_WIDTH, video.videoWidth);
+      const maxW = isOwnerEnrolled() ? ENROLLED_FRAME_WIDTH : MAX_FRAME_WIDTH;
+      const targetWidth = Math.min(maxW, video.videoWidth);
       const targetHeight = Math.max(
         1,
         Math.round((targetWidth / video.videoWidth) * video.videoHeight)
@@ -1118,6 +1184,9 @@
       const activeZone = hasClosedZone ? zonePoints : [];
       formData.append("zone", JSON.stringify(activeZone));
       formData.append("confidence", inputConfidence.value);
+      if (isOwnerEnrolled()) {
+        formData.append("embeddings", JSON.stringify(ownerProfile.embeddings));
+      }
 
       const response = await fetch("/api/detect", {
         method: "POST",
@@ -1309,7 +1378,7 @@
     return thumbCanvas ? thumbCanvas.toDataURL("image/jpeg", 0.6) : "";
   }
 
-  function handleViolationAlert(inZoneCount) {
+  function handleViolationAlert(inZoneCount, captionOverride = "", personType = "person") {
     const now = Date.now();
     const inAnalysis = analysisRunning;
     const videoTime = inAnalysis ? Number(video.currentTime.toFixed(2)) : null;
@@ -1349,16 +1418,18 @@
       console.warn("Snapshot capture failed:", err);
     }
 
+    const defaultMsg =
+      inZoneCount === 1
+        ? "1 person entered danger zone"
+        : `${inZoneCount} people entered danger zone`;
     const entry = {
       id: `${now}_${violationTotal + 1}`,
       timestamp: timestampIso,
       timeLabel,
       filename,
       violations: inZoneCount,
-      message:
-        inZoneCount === 1
-          ? "1 person entered danger zone"
-          : `${inZoneCount} people entered danger zone`,
+      message: captionOverride || defaultMsg,
+      personType: personType || "person",
       thumbnail,
       videoTime,
     };
@@ -1531,13 +1602,14 @@
   function downloadCsv() {
     if (events.length === 0) return;
 
-    const header = ["timestamp", "time", "video_time_s", "violations_in_frame", "message"];
+    const header = ["timestamp", "time", "video_time_s", "violations_in_frame", "person_type", "message"];
     const rows = events.map((ev) =>
       [
         escapeCsvCell(ev.timestamp),
         escapeCsvCell(ev.timeLabel),
         escapeCsvCell(ev.videoTime !== null && ev.videoTime !== undefined ? ev.videoTime : ""),
         escapeCsvCell(ev.violations),
+        escapeCsvCell(ev.personType || "person"),
         escapeCsvCell(ev.message),
       ].join(",")
     );
@@ -1911,6 +1983,307 @@
     savedConfidence !== null ? savedConfidence : DEFAULT_LIVE_CONFIDENCE;
   inputConfidence.value = String(initialConfidence);
   confidenceValueEl.textContent = initialConfidence.toFixed(2);
+
+  // ---- Authorized person (face enrollment & IoU tracking) ----
+
+  let ownerProfile = null;
+  let trackedPeople = [];
+  let nextTrackId = 1;
+  let enrollInProgress = false;
+  let lastFaceDebugStatus = "none";
+  let lastFaceDebugSim = 0;
+
+  function isOwnerEnrolled() {
+    return Boolean(
+      ownerProfile &&
+        Array.isArray(ownerProfile.embeddings) &&
+        ownerProfile.embeddings.length > 0
+    );
+  }
+
+  function loadOwnerProfile() {
+    try {
+      const raw = localStorage.getItem(ENROLL_STORAGE_KEY);
+      if (!raw) return null;
+      const parsed = JSON.parse(raw);
+      if (
+        parsed &&
+        typeof parsed.name === "string" &&
+        Array.isArray(parsed.embeddings) &&
+        parsed.embeddings.length > 0
+      ) {
+        return parsed;
+      }
+      return null;
+    } catch (err) {
+      return null;
+    }
+  }
+
+  function saveOwnerProfile(profile) {
+    try {
+      localStorage.setItem(ENROLL_STORAGE_KEY, JSON.stringify(profile));
+      return true;
+    } catch (err) {
+      return false;
+    }
+  }
+
+  function deleteOwnerProfile() {
+    try {
+      localStorage.removeItem(ENROLL_STORAGE_KEY);
+    } catch (err) {
+      // ignore
+    }
+    ownerProfile = null;
+    trackedPeople = [];
+    lastFaceDebugStatus = "none";
+    lastFaceDebugSim = 0;
+    updateEnrollUI();
+    updateDebugLine();
+  }
+
+  function setEnrollStatus(msg) {
+    if (!enrollStatusEl) return;
+    if (msg) {
+      enrollStatusEl.textContent = msg;
+      enrollStatusEl.hidden = false;
+    } else {
+      enrollStatusEl.textContent = "";
+      enrollStatusEl.hidden = true;
+    }
+  }
+
+  function updateEnrollUI() {
+    const enrolled = isOwnerEnrolled();
+    if (enrollBadgeEl) {
+      enrollBadgeEl.hidden = !enrolled;
+      if (enrolled) enrollBadgeEl.textContent = OWNER_ID;
+    }
+    if (btnDeleteFace) btnDeleteFace.hidden = !enrolled;
+    if (inputOwnerName && enrolled) {
+      inputOwnerName.value = ownerProfile.name;
+    }
+    if (btnEnrollFace) {
+      btnEnrollFace.disabled =
+        enrollInProgress || !(chkFaceConsent && chkFaceConsent.checked);
+    }
+    if (enrolled) {
+      setEnrollStatus(`${OWNER_ID} • ${ownerProfile.name} (enrolled)`);
+    } else if (!enrollInProgress) {
+      setEnrollStatus("");
+    }
+  }
+
+  async function captureEnrollSample() {
+    const targetWidth = Math.min(ENROLLED_FRAME_WIDTH, video.videoWidth);
+    const targetHeight = Math.max(
+      1,
+      Math.round((targetWidth / video.videoWidth) * video.videoHeight)
+    );
+    captureCanvas.width = targetWidth;
+    captureCanvas.height = targetHeight;
+    captureCtx.drawImage(video, 0, 0, targetWidth, targetHeight);
+    const blob = await new Promise((resolve) =>
+      captureCanvas.toBlob(resolve, "image/jpeg", 0.85)
+    );
+    if (!blob) throw new Error("Could not capture frame");
+    const formData = new FormData();
+    formData.append("file", blob, "enroll.jpg");
+    const response = await fetch("/api/enroll", {
+      method: "POST",
+      body: formData,
+    });
+    const data = await response.json().catch(() => ({}));
+    if (!response.ok || !Array.isArray(data.embedding)) {
+      throw new Error(data.error || "Enrollment failed");
+    }
+    return data.embedding;
+  }
+
+  async function enrollFaceFlow() {
+    if (enrollInProgress) return;
+    if (!(chkFaceConsent && chkFaceConsent.checked)) {
+      setEnrollStatus("Check the consent box first.");
+      return;
+    }
+    const name = inputOwnerName ? inputOwnerName.value.trim() : "";
+    if (!name) {
+      setEnrollStatus("Enter your name first.");
+      if (inputOwnerName) inputOwnerName.focus();
+      return;
+    }
+    if (video.videoWidth === 0 || video.videoHeight === 0) {
+      setEnrollStatus("Start camera or load a video first.");
+      return;
+    }
+
+    enrollInProgress = true;
+    updateEnrollUI();
+    const prompts = [
+      "Sample 1/3: Look straight at the camera...",
+      "Sample 2/3: Turn slightly left...",
+      "Sample 3/3: Turn slightly right...",
+    ];
+    const embeddings = [];
+
+    try {
+      for (let i = 0; i < prompts.length; i += 1) {
+        setEnrollStatus(prompts[i]);
+        await new Promise((r) => setTimeout(r, 900));
+        const emb = await captureEnrollSample();
+        embeddings.push(emb);
+      }
+      const profile = { id: OWNER_ID, name, embeddings };
+      if (!saveOwnerProfile(profile)) {
+        setEnrollStatus("Could not save to localStorage.");
+        return;
+      }
+      ownerProfile = profile;
+      trackedPeople = [];
+    } catch (err) {
+      setEnrollStatus(err.message || "Enrollment failed.");
+    } finally {
+      enrollInProgress = false;
+      updateEnrollUI();
+    }
+  }
+
+  function computeIoU(a, b) {
+    const x1 = Math.max(a.x1, b.x1);
+    const y1 = Math.max(a.y1, b.y1);
+    const x2 = Math.min(a.x2, b.x2);
+    const y2 = Math.min(a.y2, b.y2);
+    const inter = Math.max(0, x2 - x1) * Math.max(0, y2 - y1);
+    if (inter <= 0) return 0;
+    const areaA = Math.max(0, a.x2 - a.x1) * Math.max(0, a.y2 - a.y1);
+    const areaB = Math.max(0, b.x2 - b.x1) * Math.max(0, b.y2 - b.y1);
+    const union = areaA + areaB - inter;
+    return union > 0 ? inter / union : 0;
+  }
+
+  function updateTrackedPeople(boxes) {
+    const now = Date.now();
+    const usedTrackIds = new Set();
+    const nextTracks = [];
+    const alertsToTrigger = [];
+    let anyAlert = false;
+    let debugStatus = "none";
+    let debugSim = 0;
+
+    // Check heavy overlap between any two boxes in this frame
+    const heavyOverlap = new Set();
+    for (let i = 0; i < boxes.length; i += 1) {
+      for (let j = i + 1; j < boxes.length; j += 1) {
+        if (computeIoU(boxes[i], boxes[j]) >= OVERLAP_RESET_IOU) {
+          heavyOverlap.add(i);
+          heavyOverlap.add(j);
+        }
+      }
+    }
+
+    boxes.forEach((box, idx) => {
+      let bestTrack = null;
+      let bestIou = TRACK_IOU_THRESHOLD;
+      trackedPeople.forEach((tr) => {
+        if (usedTrackIds.has(tr.id)) return;
+        const iou = computeIoU(box, tr.box);
+        if (iou >= bestIou) {
+          bestIou = iou;
+          bestTrack = tr;
+        }
+      });
+
+      const track = bestTrack
+        ? { ...bestTrack, box }
+        : {
+            id: nextTrackId++,
+            box,
+            identity: "checking",
+            unknownStreak: 0,
+            firstNoFaceAt: null,
+            alertedInZone: false,
+          };
+      if (bestTrack) usedTrackIds.add(bestTrack.id);
+
+      if (heavyOverlap.has(idx) && track.identity === "owner") {
+        track.identity = "checking";
+        track.firstNoFaceAt = now;
+      }
+
+      const faceStatus = box.face_status || "no_face";
+      const sim = typeof box.similarity === "number" ? box.similarity : 0;
+      debugStatus = faceStatus;
+      debugSim = sim;
+
+      if (track.identity !== "owner") {
+        if (faceStatus === "owner") {
+          track.identity = "owner";
+          track.unknownStreak = 0;
+          track.firstNoFaceAt = null;
+        } else if (faceStatus === "unknown") {
+          track.unknownStreak += 1;
+          track.firstNoFaceAt = null;
+          if (track.unknownStreak >= UNKNOWN_CONFIRM_COUNT) {
+            track.identity = "unknown";
+          } else {
+            track.identity = "checking";
+          }
+        } else {
+          track.unknownStreak = 0;
+          if (box.in_zone) {
+            if (track.firstNoFaceAt === null) {
+              track.firstNoFaceAt = now;
+              track.identity = "checking";
+            } else if (now - track.firstNoFaceAt >= UNVERIFIED_GRACE_MS) {
+              track.identity = "unverified";
+            } else {
+              track.identity = "checking";
+            }
+          } else {
+            track.firstNoFaceAt = null;
+            track.identity = "checking";
+          }
+        }
+      }
+
+      if (!box.in_zone) {
+        track.alertedInZone = false;
+      } else if (track.identity === "unknown" || track.identity === "unverified") {
+        anyAlert = true;
+        if (!track.alertedInZone) {
+          track.alertedInZone = true;
+          const caption =
+            track.identity === "unknown"
+              ? "Unknown person in zone"
+              : "Unverified person in zone";
+          alertsToTrigger.push({
+            caption,
+            personType: track.identity,
+          });
+        }
+      }
+
+      box._identity = track.identity;
+      nextTracks.push(track);
+    });
+
+    trackedPeople = nextTracks;
+    return { anyAlert, alertsToTrigger, debugStatus, debugSim };
+  }
+
+  if (chkFaceConsent) {
+    chkFaceConsent.addEventListener("change", updateEnrollUI);
+  }
+  if (btnEnrollFace) {
+    btnEnrollFace.addEventListener("click", enrollFaceFlow);
+  }
+  if (btnDeleteFace) {
+    btnDeleteFace.addEventListener("click", deleteOwnerProfile);
+  }
+
+  ownerProfile = loadOwnerProfile();
+  updateEnrollUI();
 
   events = loadEvents();
   violationTotal = events.length;

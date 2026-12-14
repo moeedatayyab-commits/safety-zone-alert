@@ -20,6 +20,12 @@ from fastapi import FastAPI, File, Form, HTTPException, UploadFile
 from fastapi.responses import JSONResponse
 from fastapi.staticfiles import StaticFiles
 
+from app.face import (
+    extract_single_face_embedding,
+    match_face_in_person_box,
+    parse_enrolled_embeddings,
+)
+
 # Paths relative to the project root so the app works both locally and on Vercel
 BASE_DIR = Path(__file__).resolve().parent.parent
 load_dotenv(BASE_DIR / ".env")
@@ -221,11 +227,39 @@ def health() -> dict[str, str]:
     return {"status": "ok"}
 
 
+@app.post("/api/enroll")
+async def enroll(file: UploadFile = File(...)) -> JSONResponse:
+    """
+    Extract a single SFace embedding from an uploaded JPEG frame.
+    Never stores or logs images or embeddings on the server.
+    """
+    image_bytes = await file.read()
+    if not image_bytes:
+        return JSONResponse(status_code=400, content={"error": "Empty image upload"})
+
+    np_buffer = np.frombuffer(image_bytes, dtype=np.uint8)
+    frame_bgr = cv2.imdecode(np_buffer, cv2.IMREAD_COLOR)
+    if frame_bgr is None:
+        return JSONResponse(status_code=400, content={"error": "Could not decode image"})
+
+    try:
+        embedding = extract_single_face_embedding(frame_bgr)
+    except ValueError as exc:
+        return JSONResponse(status_code=400, content={"error": str(exc)})
+    except Exception:
+        return JSONResponse(
+            status_code=500, content={"error": "Face enrollment failed"}
+        )
+
+    return JSONResponse(status_code=200, content={"embedding": embedding})
+
+
 @app.post("/api/detect")
 async def detect(
     file: UploadFile = File(...),
     zone: str = Form("[]"),
     confidence: float = Form(CONF_THRESHOLD),
+    embeddings: str = Form(""),
 ) -> dict[str, Any]:
     """
     Detect people in an uploaded JPEG frame and test whether their bottom-center
@@ -249,6 +283,7 @@ async def detect(
     polygon_px = parse_zone_polygon(zone, orig_w, orig_h)
 
     raw_boxes = detect_persons(frame_bgr, conf_threshold=confidence)
+    enrolled_embeddings = parse_enrolled_embeddings(embeddings)
 
     boxes_out: list[dict[str, Any]] = []
     alert = False
@@ -271,6 +306,13 @@ async def detect(
         if in_zone:
             alert = True
 
+        if enrolled_embeddings:
+            face_status, similarity = match_face_in_person_box(
+                frame_bgr, (x1, y1, x2, y2), enrolled_embeddings
+            )
+        else:
+            face_status, similarity = "no_face", 0.0
+
         boxes_out.append(
             {
                 "x1": round(x1 / orig_w, 4),
@@ -283,6 +325,8 @@ async def detect(
                     round(bottom_y / orig_h, 4),
                 ],
                 "in_zone": in_zone,
+                "face_status": face_status,
+                "similarity": similarity,
             }
         )
 
