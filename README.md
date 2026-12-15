@@ -1,57 +1,46 @@
 # Safety Zone Alert System
 
-Browser-based monitoring system that detects people in live camera feeds or uploaded videos using YOLOv8n (ONNX Runtime) and raises an alert when a person enters a user-defined polygon danger zone.
+A multi-user web app that monitors a live camera or uploaded video, detects people with YOLOv8n (ONNX Runtime), and triggers alerts when someone steps inside a user-drawn floor danger zone.
 
-## Project Structure
+## Features
 
-- `app/main.py` — FastAPI backend (`POST /api/detect`, `GET /api/health`) using `onnxruntime`, `numpy`, and `opencv-python-headless`.
-- `public/index.html`, `public/style.css`, `public/app.js` — Mobile-first static frontend served from Vercel CDN (or by FastAPI locally).
-- `models/yolov8n.onnx` — Pre-exported YOLOv8n ONNX model (committed to Git for deployment).
-- `requirements.txt` — Lightweight runtime dependencies without PyTorch or Ultralytics.
-- `vercel.json` — Bundles `models/**` into the `app/main.py` serverless function.
+- **Accounts & Guest Mode**: Sign up, log in, reset password, or continue as guest.
+- **Per-User Discord Alerts**: Each user saves their own Discord webhook in Settings; violation snapshots are forwarded only to their own channel.
+- **History**: Last 50 violation events (no images stored) with Known/Unknown filter and CSV export.
+- **First-Time Guided Tour**: 8-step walkthrough for new users and guests, replayable anytime from **Help**.
+- **Detection & Zone Tools**: Live camera, uploaded video Analyze mode, polygon zone drawing, confidence slider, browser-only owner face enrollment, session recording, and CSV export.
 
-## Run Locally
+## Supabase Setup
 
-1. Activate the virtual environment (Windows PowerShell):
+1. Create a new project in [Supabase](https://supabase.com/).
+2. Open the **SQL Editor** and run the contents of `supabase/schema.sql`.
+3. In **Project Settings -> API Keys**, copy:
+   - `SUPABASE_URL` (Project URL)
+   - `SUPABASE_ANON_KEY` (Publishable key `sb_publishable_...`)
+   - `SUPABASE_SERVICE_ROLE_KEY` (Secret key `sb_secret_...`)
+
+## Environment Variables
+
+Create a `.env` file in the project root (for local development) and set the same variables in your hosting provider:
+
+```env
+SUPABASE_URL=https://your-project.supabase.co
+SUPABASE_ANON_KEY=sb_publishable_...
+SUPABASE_SERVICE_ROLE_KEY=sb_secret_...
+```
+
+> **Note:** `SUPABASE_SERVICE_ROLE_KEY` is used only on the backend and is never sent to the browser.
+
+## Local Run
 
 ```powershell
-.\venv\Scripts\Activate.ps1
+.\venv\Scripts\python.exe -m uvicorn app.main:app --reload
 ```
 
-On macOS / Linux:
+Open `http://127.0.0.1:8000` in your browser.
 
-```bash
-source venv/bin/activate
-```
+## Vercel Deploy
 
-2. Install the backend dependencies:
-
-```bash
-pip install -r requirements.txt
-```
-
-3. Start the FastAPI server:
-
-```bash
-uvicorn app.main:app --reload --host 0.0.0.0 --port 8000
-```
-
-4. Open `http://localhost:8000` in your browser.
-
-## Deploy on Vercel
-
-1. Make sure `models/yolov8n.onnx` is committed in your Git repository (it is not ignored in `.gitignore`).
-2. Install the Vercel CLI if you do not already have it:
-
-```bash
-npm install -g vercel
-```
-
-3. Log in and deploy from the project root:
-
-```bash
-vercel login
-vercel --prod
-```
-
-Alternatively, push the repository to GitHub/GitLab/Bitbucket and import the project in the Vercel dashboard; Vercel automatically detects `app/main.py`, `requirements.txt`, `public/`, and `vercel.json`.
+1. Push the repository to GitHub/GitLab/Bitbucket and import it into Vercel.
+2. Add `SUPABASE_URL`, `SUPABASE_ANON_KEY`, and `SUPABASE_SERVICE_ROLE_KEY` in **Project Settings -> Environment Variables**.
+3. Deploy. `vercel.json` bundles `models/**` with `app/main.py` and serves `public/` as static assets.

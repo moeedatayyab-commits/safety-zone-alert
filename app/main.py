@@ -7,7 +7,10 @@ a user-defined danger zone polygon using OpenCV's pointPolygonTest.
 """
 
 import json
+import logging
 import os
+import time
+from collections import defaultdict
 from pathlib import Path
 from typing import Any
 
@@ -16,9 +19,14 @@ import httpx
 import numpy as np
 import onnxruntime as ort
 from dotenv import load_dotenv
-from fastapi import FastAPI, File, Form, HTTPException, UploadFile
+from fastapi import FastAPI, File, Form, Header, HTTPException, UploadFile
 from fastapi.responses import JSONResponse
 from fastapi.staticfiles import StaticFiles
+from pydantic import BaseModel
+
+# Prevent httpx/httpcore from logging request URLs or headers (e.g. webhook URLs)
+logging.getLogger("httpx").setLevel(logging.WARNING)
+logging.getLogger("httpcore").setLevel(logging.WARNING)
 
 from app.face import (
     extract_single_face_embedding,
@@ -39,6 +47,21 @@ CONF_THRESHOLD = 0.8
 NMS_IOU_THRESHOLD = 0.45
 MIN_BOX_HEIGHT_RATIO = 0.25
 MIN_BOX_WIDTH_RATIO = 0.08
+
+# Supabase configuration (new publishable/secret keys; sent only in apikey header)
+SUPABASE_URL = os.environ.get("SUPABASE_URL", "").strip().rstrip("/")
+SUPABASE_ANON_KEY = os.environ.get("SUPABASE_ANON_KEY", "").strip()
+SUPABASE_SERVICE_ROLE_KEY = os.environ.get("SUPABASE_SERVICE_ROLE_KEY", "").strip()
+
+# Notification rate limiting and Discord webhook prefixes
+NOTIFY_RATE_LIMIT_PER_MIN = 20
+NOTIFY_WINDOW_SECONDS = 60.0
+DISCORD_WEBHOOK_PREFIXES = (
+    "https://discord.com/api/webhooks/",
+    "https://discordapp.com/api/webhooks/",
+)
+HISTORY_LIMIT = 50
+_notify_timestamps: dict[str, list[float]] = defaultdict(list)
 
 app = FastAPI(title="Safety Zone Alert System")
 
@@ -338,20 +361,363 @@ async def detect(
     }
 
 
+class WebhookPayload(BaseModel):
+    webhook_url: str = ""
+
+
+class EventPayload(BaseModel):
+    event_time: str
+    person_type: str
+    source: str
+    video_time_s: float | None = None
+
+
+def _supabase_configured() -> bool:
+    """Return True when Supabase URL and service role key are set."""
+    return bool(SUPABASE_URL and SUPABASE_SERVICE_ROLE_KEY)
+
+
+def _service_headers() -> dict[str, str]:
+    """Headers for backend Supabase REST calls using apikey only (never Bearer)."""
+    return {
+        "apikey": SUPABASE_SERVICE_ROLE_KEY,
+        "Content-Type": "application/json",
+    }
+
+
+async def _verify_user(authorization: str | None) -> str:
+    """
+    Verify the user's Supabase access token by calling /auth/v1/user.
+    Returns the authenticated user's UUID string, or raises HTTPException(401).
+    """
+    if not authorization or not authorization.lower().startswith("bearer "):
+        raise HTTPException(status_code=401, detail="Not logged in")
+
+    token = authorization.split(" ", 1)[1].strip()
+    if not token:
+        raise HTTPException(status_code=401, detail="Not logged in")
+
+    if not SUPABASE_URL or not (SUPABASE_ANON_KEY or SUPABASE_SERVICE_ROLE_KEY):
+        raise HTTPException(status_code=503, detail="Auth service is not configured")
+
+    api_key = SUPABASE_ANON_KEY or SUPABASE_SERVICE_ROLE_KEY
+    try:
+        async with httpx.AsyncClient(timeout=8.0) as client:
+            resp = await client.get(
+                f"{SUPABASE_URL}/auth/v1/user",
+                headers={
+                    "apikey": api_key,
+                    "Authorization": f"Bearer {token}",
+                },
+            )
+    except httpx.RequestError:
+        raise HTTPException(status_code=503, detail="Could not reach auth service")
+
+    if resp.status_code != 200:
+        raise HTTPException(status_code=401, detail="Invalid or expired session")
+
+    data = resp.json()
+    user_id = data.get("id")
+    if not user_id:
+        raise HTTPException(status_code=401, detail="Invalid user session")
+    return str(user_id)
+
+
+def _check_notify_rate_limit(user_id: str) -> bool:
+    """Return True if the user is within the per-minute notify rate limit."""
+    now = time.monotonic()
+    cutoff = now - NOTIFY_WINDOW_SECONDS
+    recent = [ts for ts in _notify_timestamps[user_id] if ts > cutoff]
+    if len(recent) >= NOTIFY_RATE_LIMIT_PER_MIN:
+        _notify_timestamps[user_id] = recent
+        return False
+    recent.append(now)
+    _notify_timestamps[user_id] = recent
+    return True
+
+
+@app.get("/api/config")
+async def get_config() -> JSONResponse:
+    """Return public Supabase URL and publishable anon key for the frontend."""
+    return JSONResponse(
+        status_code=200,
+        content={
+            "supabaseUrl": SUPABASE_URL,
+            "supabaseAnonKey": SUPABASE_ANON_KEY,
+        },
+    )
+
+
+@app.get("/api/settings/webhook")
+async def get_webhook_status(
+    authorization: str | None = Header(default=None),
+) -> JSONResponse:
+    """Return whether the user has a webhook saved and its last 6 characters."""
+    user_id = await _verify_user(authorization)
+    if not _supabase_configured():
+        return JSONResponse(
+            status_code=503,
+            content={"ok": False, "error": "Database is not configured"},
+        )
+
+    try:
+        async with httpx.AsyncClient(timeout=8.0) as client:
+            resp = await client.get(
+                f"{SUPABASE_URL}/rest/v1/profiles",
+                params={"user_id": f"eq.{user_id}", "select": "webhook_url"},
+                headers=_service_headers(),
+            )
+    except httpx.RequestError:
+        return JSONResponse(
+            status_code=503,
+            content={"ok": False, "error": "Could not reach database"},
+        )
+
+    if resp.status_code != 200:
+        return JSONResponse(
+            status_code=502,
+            content={"ok": False, "error": "Could not read profile"},
+        )
+
+    rows = resp.json()
+    webhook_url = (rows[0].get("webhook_url") or "").strip() if rows else ""
+    return JSONResponse(
+        status_code=200,
+        content={
+            "ok": True,
+            "has_webhook": bool(webhook_url),
+            "webhook_last6": webhook_url[-6:] if webhook_url else "",
+        },
+    )
+
+
+@app.post("/api/settings/webhook")
+async def save_webhook(
+    payload: WebhookPayload,
+    authorization: str | None = Header(default=None),
+) -> JSONResponse:
+    """Validate and save the user's Discord webhook URL in profiles."""
+    user_id = await _verify_user(authorization)
+    if not _supabase_configured():
+        return JSONResponse(
+            status_code=503,
+            content={"ok": False, "error": "Database is not configured"},
+        )
+
+    webhook_url = payload.webhook_url.strip()
+    if not webhook_url.startswith(DISCORD_WEBHOOK_PREFIXES):
+        return JSONResponse(
+            status_code=400,
+            content={
+                "ok": False,
+                "error": "Webhook URL must start with https://discord.com/api/webhooks/ or https://discordapp.com/api/webhooks/",
+            },
+        )
+
+    headers = _service_headers()
+    headers["Prefer"] = "resolution=merge-duplicates,return=minimal"
+    try:
+        async with httpx.AsyncClient(timeout=8.0) as client:
+            resp = await client.post(
+                f"{SUPABASE_URL}/rest/v1/profiles",
+                params={"on_conflict": "user_id"},
+                headers=headers,
+                json={"user_id": user_id, "webhook_url": webhook_url},
+            )
+    except httpx.RequestError:
+        return JSONResponse(
+            status_code=503,
+            content={"ok": False, "error": "Could not reach database"},
+        )
+
+    if not (200 <= resp.status_code < 300):
+        return JSONResponse(
+            status_code=502,
+            content={"ok": False, "error": "Could not save webhook"},
+        )
+
+    return JSONResponse(
+        status_code=200,
+        content={
+            "ok": True,
+            "has_webhook": True,
+            "webhook_last6": webhook_url[-6:],
+        },
+    )
+
+
+@app.delete("/api/settings/webhook")
+async def delete_webhook(
+    authorization: str | None = Header(default=None),
+) -> JSONResponse:
+    """Remove the user's saved Discord webhook URL."""
+    user_id = await _verify_user(authorization)
+    if not _supabase_configured():
+        return JSONResponse(
+            status_code=503,
+            content={"ok": False, "error": "Database is not configured"},
+        )
+
+    try:
+        async with httpx.AsyncClient(timeout=8.0) as client:
+            resp = await client.patch(
+                f"{SUPABASE_URL}/rest/v1/profiles",
+                params={"user_id": f"eq.{user_id}"},
+                headers=_service_headers(),
+                json={"webhook_url": None},
+            )
+    except httpx.RequestError:
+        return JSONResponse(
+            status_code=503,
+            content={"ok": False, "error": "Could not reach database"},
+        )
+
+    if not (200 <= resp.status_code < 300):
+        return JSONResponse(
+            status_code=502,
+            content={"ok": False, "error": "Could not remove webhook"},
+        )
+
+    return JSONResponse(status_code=200, content={"ok": True, "has_webhook": False})
+
+
+@app.post("/api/events")
+async def create_event(
+    payload: EventPayload,
+    authorization: str | None = Header(default=None),
+) -> JSONResponse:
+    """Save one violation event row (no image) for the authenticated user."""
+    user_id = await _verify_user(authorization)
+    if not _supabase_configured():
+        return JSONResponse(
+            status_code=503,
+            content={"ok": False, "error": "Database is not configured"},
+        )
+
+    headers = _service_headers()
+    headers["Prefer"] = "return=minimal"
+    try:
+        async with httpx.AsyncClient(timeout=8.0) as client:
+            resp = await client.post(
+                f"{SUPABASE_URL}/rest/v1/events",
+                headers=headers,
+                json={
+                    "user_id": user_id,
+                    "event_time": payload.event_time,
+                    "person_type": payload.person_type,
+                    "source": payload.source,
+                    "video_time_s": payload.video_time_s,
+                },
+            )
+    except httpx.RequestError:
+        return JSONResponse(
+            status_code=503,
+            content={"ok": False, "error": "Could not reach database"},
+        )
+
+    if not (200 <= resp.status_code < 300):
+        return JSONResponse(
+            status_code=502,
+            content={"ok": False, "error": "Could not save event"},
+        )
+
+    return JSONResponse(status_code=201, content={"ok": True})
+
+
+@app.get("/api/events")
+async def list_events(
+    authorization: str | None = Header(default=None),
+) -> JSONResponse:
+    """Return the authenticated user's last 50 violation events."""
+    user_id = await _verify_user(authorization)
+    if not _supabase_configured():
+        return JSONResponse(
+            status_code=503,
+            content={"ok": False, "error": "Database is not configured"},
+        )
+
+    try:
+        async with httpx.AsyncClient(timeout=8.0) as client:
+            resp = await client.get(
+                f"{SUPABASE_URL}/rest/v1/events",
+                params={
+                    "user_id": f"eq.{user_id}",
+                    "select": "id,created_at,event_time,person_type,source,video_time_s",
+                    "order": "created_at.desc",
+                    "limit": str(HISTORY_LIMIT),
+                },
+                headers=_service_headers(),
+            )
+    except httpx.RequestError:
+        return JSONResponse(
+            status_code=503,
+            content={"ok": False, "error": "Could not reach database"},
+        )
+
+    if resp.status_code != 200:
+        return JSONResponse(
+            status_code=502,
+            content={"ok": False, "error": "Could not load history"},
+        )
+
+    return JSONResponse(status_code=200, content={"ok": True, "events": resp.json()})
+
+
 @app.post("/api/notify")
 async def notify(
     snapshot: UploadFile = File(...),
     caption: str = Form(""),
+    authorization: str | None = Header(default=None),
 ) -> JSONResponse:
     """
-    Forward a violation snapshot and caption to the configured Discord webhook.
-    Never logs or exposes the webhook URL, and always returns JSON on failure.
+    Forward a violation snapshot and caption to the authenticated user's
+    saved Discord webhook. Never logs or exposes the webhook URL.
     """
-    webhook_url = os.environ.get("DISCORD_WEBHOOK_URL", "").strip()
-    if not webhook_url:
+    try:
+        user_id = await _verify_user(authorization)
+    except HTTPException as exc:
+        return JSONResponse(
+            status_code=exc.status_code,
+            content={"ok": False, "error": exc.detail},
+        )
+
+    if not _check_notify_rate_limit(user_id):
+        return JSONResponse(
+            status_code=429,
+            content={"ok": False, "error": "Rate limit exceeded (20 alerts per minute)"},
+        )
+
+    if not _supabase_configured():
         return JSONResponse(
             status_code=503,
-            content={"ok": False, "error": "Discord webhook is not configured"},
+            content={"ok": False, "error": "Database is not configured"},
+        )
+
+    try:
+        async with httpx.AsyncClient(timeout=8.0) as client:
+            prof_resp = await client.get(
+                f"{SUPABASE_URL}/rest/v1/profiles",
+                params={"user_id": f"eq.{user_id}", "select": "webhook_url"},
+                headers=_service_headers(),
+            )
+    except httpx.RequestError:
+        return JSONResponse(
+            status_code=503,
+            content={"ok": False, "error": "Could not reach database"},
+        )
+
+    if prof_resp.status_code != 200:
+        return JSONResponse(
+            status_code=502,
+            content={"ok": False, "error": "Could not look up webhook"},
+        )
+
+    rows = prof_resp.json()
+    webhook_url = (rows[0].get("webhook_url") or "").strip() if rows else ""
+    if not webhook_url:
+        return JSONResponse(
+            status_code=400,
+            content={"ok": False, "error": "No Discord webhook saved in Settings"},
         )
 
     try:

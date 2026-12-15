@@ -8,12 +8,100 @@
 </head>
 <body>
   <header class="page-header">
-    <h1>Safety Zone Alert System</h1>
+    <div class="header-inner">
+      <a href="#app" class="brand-title">Safety Zone Alert System</a>
+      <nav class="header-nav" id="header-nav" aria-label="Main navigation">
+        <button type="button" class="nav-btn" id="btn-nav-app">Monitor</button>
+        <button type="button" class="nav-btn" id="btn-nav-history">History</button>
+        <button type="button" class="nav-btn" id="btn-nav-settings">Settings</button>
+        <button type="button" class="nav-btn" id="btn-nav-help">Help</button>
+        <span class="user-menu" id="user-menu">
+          <span class="user-name" id="header-user-name">Guest</span>
+          <button type="button" class="nav-btn" id="btn-logout">Log in</button>
+        </span>
+      </nav>
+    </div>
   </header>
 
-  <main class="layout">
+  <!-- LOGIN VIEW -->
+  <main class="auth-page" id="view-login" hidden>
+    <section class="auth-card">
+      <h2>Welcome</h2>
+      <p class="auth-desc">
+        Monitor a camera or uploaded video for people entering a floor safety zone you draw.
+      </p>
+      <ul class="auth-bullets">
+        <li>Draw a custom danger zone on any live camera or video.</li>
+        <li>Optional face enrollment in your browser marks you as safe.</li>
+        <li>Send violation snapshots to your own Discord channel.</li>
+      </ul>
+
+      <form id="form-login" class="auth-form">
+        <label class="field-label" for="login-email">Email</label>
+        <input type="email" id="login-email" class="text-input" required autocomplete="email">
+
+        <label class="field-label" for="login-password">Password</label>
+        <input type="password" id="login-password" class="text-input" required autocomplete="current-password">
+
+        <p class="hint-line" id="login-message" hidden></p>
+
+        <div class="auth-actions">
+          <button type="submit" class="btn-primary" id="btn-login-submit">Log in</button>
+          <button type="button" id="btn-forgot-password">Forgot password</button>
+        </div>
+      </form>
+
+      <div class="auth-footer">
+        <a href="#signup" class="text-link">Create an account</a>
+        <button type="button" id="btn-continue-guest">Continue as guest</button>
+      </div>
+    </section>
+  </main>
+
+  <!-- SIGNUP VIEW -->
+  <main class="auth-page" id="view-signup" hidden>
+    <section class="auth-card">
+      <h2>Create an account</h2>
+      <p class="auth-desc">
+        Save your Discord webhook and violation history to your own account.
+      </p>
+
+      <form id="form-signup" class="auth-form">
+        <label class="field-label" for="signup-name">Name</label>
+        <input type="text" id="signup-name" class="text-input" required maxlength="40" autocomplete="name">
+
+        <label class="field-label" for="signup-email">Email</label>
+        <input type="email" id="signup-email" class="text-input" required autocomplete="email">
+
+        <label class="field-label" for="signup-password">Password</label>
+        <input type="password" id="signup-password" class="text-input" required minlength="6" autocomplete="new-password">
+
+        <label class="field-label" for="signup-password-repeat">Repeat password</label>
+        <input type="password" id="signup-password-repeat" class="text-input" required minlength="6" autocomplete="new-password">
+
+        <label class="checkbox-label" for="chk-signup-consent">
+          <input type="checkbox" id="chk-signup-consent" required>
+          I consent to using my camera or uploaded videos for person detection, and saving optional face data only in this browser.
+        </label>
+
+        <p class="hint-line" id="signup-message" hidden></p>
+
+        <div class="auth-actions">
+          <button type="submit" class="btn-primary" id="btn-signup-submit">Sign up</button>
+          <a href="#login" class="text-link">Back to login</a>
+        </div>
+      </form>
+    </section>
+  </main>
+
+  <!-- MAIN MONITOR VIEW -->
+  <main class="layout" id="view-app" hidden>
+    <div class="guest-banner" id="guest-banner" hidden>
+      You are using guest mode. Detection, zone drawing, alarm, recording, and CSV downloads work, while Discord alerts, saved history, and settings are disabled until you <a href="#login" class="text-link">log in</a>.
+    </div>
+
     <section class="monitor-column" aria-label="Video monitor">
-      <div class="controls-bar">
+      <div class="controls-bar" id="tour-step-source">
         <button type="button" class="btn-primary" id="btn-start-system">Start system</button>
         <button type="button" id="btn-start-camera">Start camera</button>
         <button type="button" id="btn-switch-camera">Switch camera</button>
@@ -49,21 +137,31 @@
       <p class="hint-line hint-amber" id="send-alert-hint" hidden>Send alert is off: Discord will not receive violations.</p>
 
       <div class="controls-bar controls-confidence">
-        <label class="slider-label" for="input-confidence">
-          Detection confidence: <span id="confidence-value">0.50</span>
-        </label>
-        <input type="range" id="input-confidence" min="0.5" max="0.95" step="0.05" value="0.5">
+        <div class="control-stack">
+          <div class="control-row">
+            <label class="slider-label" for="input-confidence">
+              Detection confidence: <span id="confidence-value">0.50</span>
+            </label>
+            <input type="range" id="input-confidence" min="0.5" max="0.95" step="0.05" value="0.5">
+          </div>
+          <span class="control-hint">Higher values reduce false detections; lower values catch more distant people.</span>
+        </div>
       </div>
 
       <div class="controls-bar controls-speed">
-        <label class="select-label" for="select-analysis-speed">
-          Analysis speed (uploaded video)
-        </label>
-        <select id="select-analysis-speed" class="select-control">
-          <option value="0.25">Fine (0.25 s)</option>
-          <option value="0.5" selected>Normal (0.5 s)</option>
-          <option value="1">Fast (1 s)</option>
-        </select>
+        <div class="control-stack">
+          <div class="control-row">
+            <label class="select-label" for="select-analysis-speed">
+              Analysis speed (uploaded video)
+            </label>
+            <select id="select-analysis-speed" class="select-control">
+              <option value="0.25">Fine (0.25 s)</option>
+              <option value="0.5" selected>Normal (0.5 s)</option>
+              <option value="1">Fast (1 s)</option>
+            </select>
+          </div>
+          <span class="control-hint">Controls how many seconds apart frames are checked in Analyze mode.</span>
+        </div>
       </div>
 
       <div class="enroll-panel" id="enroll-panel">
@@ -97,7 +195,7 @@
         <button type="button" id="btn-download-recording" hidden>Download session video</button>
       </div>
 
-      <div class="status-strip" aria-live="polite">
+      <div class="status-strip" id="status-strip" aria-live="polite">
         <div class="metric">
           <span class="metric-label">Status</span>
           <span class="metric-value status-safe" id="status-value">SAFE</span>
@@ -132,11 +230,121 @@
       </div>
 
       <div class="event-list" id="event-list">
-        <p class="empty-log" id="empty-log">No violations recorded.</p>
+        <p class="empty-log" id="empty-log">No events yet. Start the system and walk into the zone.</p>
+      </div>
+
+      <div class="tips-panel">
+        <h3>Tips for best results</h3>
+        <ul>
+          <li>Stand 2 to 4 meters away from the camera.</li>
+          <li>Keep your full body visible so your feet are detected.</li>
+          <li>Use good, even lighting without strong backlight.</li>
+          <li>Draw the danger zone on the floor where feet will step.</li>
+        </ul>
       </div>
     </section>
   </main>
 
+  <!-- SETTINGS VIEW -->
+  <main class="subpage" id="view-settings" hidden>
+    <section class="panel-card">
+      <h2>Settings</h2>
+      <p class="privacy-note">
+        Privacy: face data stays only in this browser (localStorage). Violation snapshots go only to your own Discord webhook and are not stored on the server.
+      </p>
+
+      <div class="settings-group">
+        <label class="field-label" for="settings-display-name">Display name</label>
+        <div class="inline-row">
+          <input type="text" id="settings-display-name" class="text-input" maxlength="40" placeholder="Your name">
+          <button type="button" class="btn-primary" id="btn-save-name">Save name</button>
+        </div>
+      </div>
+
+      <div class="settings-group">
+        <label class="field-label" for="settings-webhook-url">Discord webhook URL</label>
+        <p class="control-hint" id="webhook-saved-hint">No webhook saved.</p>
+        <div class="inline-row">
+          <input type="password" id="settings-webhook-url" class="text-input" placeholder="https://discord.com/api/webhooks/...">
+          <button type="button" class="btn-primary" id="btn-save-webhook">Save</button>
+          <button type="button" id="btn-settings-test-alert">Send test alert</button>
+          <button type="button" id="btn-remove-webhook">Remove webhook</button>
+        </div>
+        <details class="webhook-help">
+          <summary>How to create a Discord webhook</summary>
+          <ol>
+            <li>Open your Discord server and go to a channel's Edit Channel settings.</li>
+            <li>Open Integrations, then Webhooks, and click New Webhook.</li>
+            <li>Click Copy Webhook URL and paste it above.</li>
+          </ol>
+        </details>
+      </div>
+
+      <p class="hint-line" id="settings-message" hidden></p>
+
+      <div class="settings-group danger-zone">
+        <h3>Your data</h3>
+        <div class="inline-row">
+          <button type="button" id="btn-settings-delete-face">Delete my face data</button>
+          <button type="button" class="btn-danger" id="btn-delete-account-data">Delete my account data</button>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <!-- HISTORY VIEW -->
+  <main class="subpage" id="view-history" hidden>
+    <section class="panel-card">
+      <div class="log-header">
+        <h2>Violation history (last 50)</h2>
+        <div class="log-actions">
+          <select id="history-filter" class="select-control" aria-label="Filter by person type">
+            <option value="all">All people</option>
+            <option value="known">Known</option>
+            <option value="unknown">Unknown</option>
+          </select>
+          <button type="button" id="btn-download-history-csv">Download my history CSV</button>
+        </div>
+      </div>
+      <p class="hint-line" id="history-message" hidden></p>
+      <div class="history-table-wrap">
+        <table class="history-table">
+          <thead>
+            <tr>
+              <th>Date</th>
+              <th>Event time</th>
+              <th>Person</th>
+              <th>Source</th>
+              <th>Video time</th>
+            </tr>
+          </thead>
+          <tbody id="history-tbody">
+            <tr><td colspan="5">No saved events yet.</td></tr>
+          </tbody>
+        </table>
+      </div>
+    </section>
+  </main>
+
+  <!-- GUIDED TOUR OVERLAY -->
+  <div class="tour-backdrop" id="tour-backdrop" hidden></div>
+  <div class="tour-tooltip" id="tour-tooltip" role="dialog" aria-modal="true" aria-labelledby="tour-title" hidden>
+    <div class="tour-header">
+      <span class="tour-badge" id="tour-step-badge">Step 1 of 8</span>
+      <button type="button" class="tour-skip" id="btn-tour-skip">Skip</button>
+    </div>
+    <h3 class="tour-title" id="tour-title">Welcome</h3>
+    <p class="tour-body" id="tour-body"></p>
+    <div class="tour-footer">
+      <button type="button" id="btn-tour-dont-show">Don't show again</button>
+      <div class="tour-nav">
+        <button type="button" id="btn-tour-back">Back</button>
+        <button type="button" class="btn-primary" id="btn-tour-next">Next</button>
+      </div>
+    </div>
+  </div>
+
+  <script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2.49.4/dist/umd/supabase.min.js"></script>
   <script src="/app.js"></script>
 </body>
 </html>
