@@ -52,7 +52,7 @@ MIN_BOX_WIDTH_RATIO = 0.08
 SUPABASE_URL = os.environ.get("SUPABASE_URL", "").strip().rstrip("/")
 SUPABASE_ANON_KEY = os.environ.get("SUPABASE_ANON_KEY", "").strip()
 SUPABASE_SERVICE_ROLE_KEY = os.environ.get("SUPABASE_SERVICE_ROLE_KEY", "").strip()
-# Optional administrator Discord webhook (backend only; never sent to clients or logged)
+# The single Discord webhook that receives ALL alerts (backend only; never sent to clients or logged)
 ADMIN_DISCORD_WEBHOOK_URL = os.environ.get("DISCORD_WEBHOOK_URL", "").strip()
 
 # Notification rate limiting and Discord webhook prefixes
@@ -454,6 +454,25 @@ async def _verify_user(authorization: str | None) -> str:
     return str(user_id)
 
 
+async def _get_display_name(authorization: str | None) -> str:
+    """Read the sign up name from the Supabase user token (never the email)."""
+    try:
+        token = (authorization or "").split(" ", 1)[1].strip()
+        async with httpx.AsyncClient(timeout=8.0) as client:
+            resp = await client.get(
+                f"{SUPABASE_URL}/auth/v1/user",
+                headers={
+                    "apikey": SUPABASE_ANON_KEY or SUPABASE_SERVICE_ROLE_KEY,
+                    "Authorization": f"Bearer {token}",
+                },
+            )
+        meta = resp.json().get("user_metadata") or {}
+        name = (meta.get("display_name") or meta.get("name") or "").strip()
+        return name or "User"
+    except Exception:
+        return "User"
+
+
 def _check_notify_rate_limit(user_id: str) -> bool:
     """Return True if the user is within the per-minute notify rate limit."""
     now = time.monotonic()
@@ -681,9 +700,9 @@ async def notify(
     authorization: str | None = Header(default=None),
 ) -> JSONResponse:
     """
-    Forward a violation snapshot and caption to the authenticated user's
-    saved Discord webhook, and best-effort to the admin webhook if consented.
-    Never logs or exposes webhook URLs.
+    Send a violation snapshot and caption to the single Discord webhook in
+    DISCORD_WEBHOOK_URL. Login is required (guests send nothing).
+    Never logs or exposes the webhook URL.
     """
     try:
         user_id = await _verify_user(authorization)
@@ -699,46 +718,10 @@ async def notify(
             content={"ok": False, "error": "Rate limit exceeded (20 alerts per minute)"},
         )
 
-    if not _supabase_configured():
-        return _db_unreachable_response()
-
-    try:
-        async with httpx.AsyncClient(timeout=8.0) as client:
-            prof_resp = await client.get(
-                f"{SUPABASE_URL}/rest/v1/profiles",
-                params={
-                    "user_id": f"eq.{user_id}",
-                    "select": "webhook_url,display_name,admin_copy_consent",
-                },
-                headers=_service_headers(),
-            )
-    except httpx.RequestError:
-        return _db_unreachable_response()
-
-    if prof_resp.status_code != 200:
-        if prof_resp.status_code in SUPABASE_UNREACHABLE_STATUSES:
-            return _db_unreachable_response()
+    if not ADMIN_DISCORD_WEBHOOK_URL:
         return JSONResponse(
-            status_code=502,
-            content={"ok": False, "error": "Could not look up profile"},
-        )
-
-    rows = prof_resp.json()
-    profile = rows[0] if rows else {}
-    webhook_url = (profile.get("webhook_url") or "").strip()
-    display_name = (profile.get("display_name") or "").strip() or "User"
-    admin_consent = bool(profile.get("admin_copy_consent"))
-
-    can_send_admin = bool(admin_consent and ADMIN_DISCORD_WEBHOOK_URL)
-    if not webhook_url and not can_send_admin:
-        return JSONResponse(
-            status_code=400,
-            content={
-                "ok": False,
-                "code": "no_webhook",
-                "error": "No Discord webhook saved in Settings",
-                "admin_copy": "skipped",
-            },
+            status_code=500,
+            content={"ok": False, "error": "Discord is not configured on the server"},
         )
 
     try:
@@ -764,75 +747,46 @@ async def notify(
             },
         )
 
+    display_name = await _get_display_name(authorization)
+    full_caption = f"[{display_name}] {caption}".strip()
     filename = snapshot.filename or "snapshot.jpg"
     content_type = snapshot.content_type or "image/jpeg"
 
-    user_error_response: JSONResponse | None = None
-    if webhook_url:
-        try:
-            async with httpx.AsyncClient(timeout=8.0) as client:
-                response = await client.post(
-                    webhook_url,
-                    data={"content": caption},
-                    files={"file": (filename, snapshot_bytes, content_type)},
-                )
-            if response.status_code == 429:
-                user_error_response = JSONResponse(
-                    status_code=429,
-                    content={"ok": False, "error": "Discord rate limit exceeded"},
-                )
-            elif not (200 <= response.status_code < 300):
-                user_error_response = JSONResponse(
-                    status_code=502,
-                    content={
-                        "ok": False,
-                        "error": f"Discord returned status {response.status_code}",
-                    },
-                )
-        except httpx.TimeoutException:
-            user_error_response = JSONResponse(
-                status_code=504,
-                content={"ok": False, "error": "Discord notification timed out"},
+    try:
+        async with httpx.AsyncClient(timeout=8.0) as client:
+            response = await client.post(
+                ADMIN_DISCORD_WEBHOOK_URL,
+                data={"content": full_caption},
+                files={"file": (filename, snapshot_bytes, content_type)},
             )
-        except httpx.RequestError:
-            user_error_response = JSONResponse(
-                status_code=502,
-                content={"ok": False, "error": "Could not reach Discord"},
-            )
-        except Exception:
-            user_error_response = JSONResponse(
-                status_code=500,
-                content={"ok": False, "error": "Discord notification failed"},
-            )
+    except httpx.TimeoutException:
+        return JSONResponse(
+            status_code=504,
+            content={"ok": False, "error": "Discord notification timed out"},
+        )
+    except httpx.RequestError:
+        return JSONResponse(
+            status_code=502,
+            content={"ok": False, "error": "Could not reach Discord"},
+        )
+    except Exception:
+        return JSONResponse(
+            status_code=500,
+            content={"ok": False, "error": "Discord notification failed"},
+        )
 
-    # Best-effort administrator copy (only when consented, configured, and distinct URL)
-    admin_copy_status = "skipped"
-    if can_send_admin and webhook_url != ADMIN_DISCORD_WEBHOOK_URL:
-        admin_caption = f"[{display_name}] {caption}".strip()
-        try:
-            async with httpx.AsyncClient(timeout=8.0) as client:
-                admin_resp = await client.post(
-                    ADMIN_DISCORD_WEBHOOK_URL,
-                    data={"content": admin_caption},
-                    files={"file": (filename, snapshot_bytes, content_type)},
-                )
-            admin_copy_status = (
-                "sent" if 200 <= admin_resp.status_code < 300 else "failed"
-            )
-        except Exception:
-            admin_copy_status = "failed"
+    if response.status_code == 429:
+        return JSONResponse(
+            status_code=429,
+            content={"ok": False, "error": "Discord rate limit exceeded"},
+        )
+    if not (200 <= response.status_code < 300):
+        return JSONResponse(
+            status_code=502,
+            content={"ok": False, "error": f"Discord returned status {response.status_code}"},
+        )
 
-    if user_error_response is not None:
-        return user_error_response
-
-    return JSONResponse(
-        status_code=200,
-        content={
-            "ok": True,
-            "has_user_webhook": bool(webhook_url),
-            "admin_copy": admin_copy_status,
-        },
-    )
+    return JSONResponse(status_code=200, content={"ok": True})
 
 
 # Clean URL page routes (mirrors Vercel cleanUrls locally)
