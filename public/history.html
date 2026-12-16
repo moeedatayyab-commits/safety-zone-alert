@@ -1,0 +1,62 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>History - Safety Zone Alert System</title>
+  <link rel="stylesheet" href="/style.css">
+</head>
+<body>
+  <header class="page-header">
+    <div class="header-inner">
+      <a href="/app" class="brand-title" id="brand-link">Safety Zone Alert System</a>
+    </div>
+  </header>
+
+  <main class="subpage" id="view-history">
+    <section class="panel-card">
+      <div class="page-top-bar">
+        <h1 class="section-title">Violation history (last 50)</h1>
+        <a href="/app" class="btn btn-secondary">Back to app</a>
+      </div>
+
+      <div class="guest-notice" id="history-guest-notice" hidden>
+        <p>Log in to use this. Saved cloud violation history is only available for signed-in accounts.</p>
+        <a href="/login" class="btn btn-primary">Log in</a>
+      </div>
+
+      <div id="history-auth-content" hidden>
+        <div class="log-actions">
+          <select id="history-filter" class="select-control" aria-label="Filter by person type">
+            <option value="all">All people</option>
+            <option value="known">Known</option>
+            <option value="unknown">Unknown</option>
+          </select>
+          <button type="button" class="btn-secondary" id="btn-download-history-csv">Download my history CSV</button>
+        </div>
+        <p class="hint-line" id="history-message" role="status" hidden></p>
+        <div class="history-table-wrap">
+          <table class="history-table">
+            <thead>
+              <tr>
+                <th>Date</th>
+                <th>Event time</th>
+                <th>Person</th>
+                <th>Source</th>
+                <th>Video time</th>
+              </tr>
+            </thead>
+            <tbody id="history-tbody">
+              <tr><td colspan="5">No saved events yet.</td></tr>
+            </tbody>
+          </table>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2.49.4/dist/umd/supabase.min.js"></script>
+  <script src="/common.js"></script>
+  <script src="/history.js"></script>
+</body>
+</html>

@@ -43,4 +43,15 @@ Open `http://127.0.0.1:8000` in your browser.
 
 1. Push the repository to GitHub/GitLab/Bitbucket and import it into Vercel.
 2. Add `SUPABASE_URL`, `SUPABASE_ANON_KEY`, and `SUPABASE_SERVICE_ROLE_KEY` in **Project Settings -> Environment Variables**.
-3. Deploy. `vercel.json` bundles `models/**` with `app/main.py` and serves `public/` as static assets.
+3. Deploy. `vercel.json` bundles `models/**` with `app/main.py`, enables `cleanUrls`, and serves `public/` as static assets.
+
+## Free tier notes
+
+- **Supabase pausing**: Supabase Free projects pause after 7 days of inactivity. If the app shows `"The database is not reachable. Please try again later."`, open your Supabase dashboard and click **Restore project** (guest mode continues working in the meantime).
+- **Supabase email limit**: Supabase Free has a strict built-in email rate limit (~2–4 emails/hour for sign-up confirmations and password resets). For personal testing or demos, you can turn off **Confirm email** under **Authentication -> Providers -> Email** in the Supabase dashboard.
+- **Supabase Redirect URLs**: Under **Authentication -> URL Configuration**, add your local and deployed reset URLs to **Redirect URLs**, for example:
+  - `http://127.0.0.1:8000/reset`
+  - `http://localhost:8000/reset`
+  - `https://your-app.vercel.app/reset`
+- **Vercel 4.5 MB request limit & Discord file limit**: Live detection frames are downscaled to max 640 px width (JPEG quality 0.7), and Discord alert snapshots are compressed under 1 MB before upload so neither Vercel's 4.5 MB serverless payload limit nor Discord's upload limit is exceeded.
+- **Vercel Hobby plan**: Vercel Hobby is for personal, non-commercial use only.

@@ -1,0 +1,44 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Log in - Safety Zone Alert System</title>
+  <link rel="stylesheet" href="/style.css">
+</head>
+<body>
+  <header class="page-header">
+    <div class="header-inner">
+      <a href="/" class="brand-title" id="brand-link">Safety Zone Alert System</a>
+    </div>
+  </header>
+
+  <main class="auth-page" id="view-login">
+    <section class="panel-card">
+      <h1 class="section-title">Log in</h1>
+      <form id="form-login" class="auth-form" novalidate>
+        <label class="field-label" for="login-email">Email</label>
+        <input type="email" id="login-email" class="text-input" required autocomplete="email">
+
+        <label class="field-label" for="login-password">Password</label>
+        <input type="password" id="login-password" class="text-input" required autocomplete="current-password">
+
+        <p class="hint-line" id="login-message" role="status" hidden></p>
+
+        <div class="auth-actions">
+          <button type="submit" class="btn-primary" id="btn-login-submit">Log in</button>
+          <a href="/forgot" class="text-link">Forgot password?</a>
+        </div>
+      </form>
+      <div class="auth-footer">
+        <a href="/signup" class="text-link">Create account</a>
+        <a href="/" class="text-link">Back to welcome</a>
+      </div>
+    </section>
+  </main>
+
+  <script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2.49.4/dist/umd/supabase.min.js"></script>
+  <script src="/common.js"></script>
+  <script src="/login.js"></script>
+</body>
+</html>

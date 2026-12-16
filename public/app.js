@@ -15,17 +15,25 @@
   const API_TIMEOUT_MS = 8000;    // Abort /api/detect if no response within 8s (cold start safe)
   const MAX_MISS_FRAMES = 2;      // Keep boxes/presence for up to 2 missed responses
   const NO_PERSON_HINT_MS = 5000; // Show camera framing hint after 5s with 0 people
-  const MAX_FRAME_WIDTH = 480;    // Downscale frame width sent to backend
+  const MAX_FRAME_WIDTH = 640;    // Max frame width sent to /api/detect (Free tier safe)
   const ENROLLED_FRAME_WIDTH = 640; // Frame width when owner face is enrolled
   const UNVERIFIED_GRACE_MS = 4000; // Wait 4s on no_face before alerting as unverified
+  const OWNER_CONFIRM_COUNT = 3;    // Consecutive "owner" frames required before green box
   const UNKNOWN_CONFIRM_COUNT = 2;  // Consecutive unknown responses before alerting
+  const OWNER_TRACK_MIN_IOU = 0.5;  // Minimum IoU with previous box to keep owner identity
   const TRACK_IOU_THRESHOLD = 0.3;  // Minimum IoU to match a person across frames
-  const OVERLAP_RESET_IOU = 0.45;   // Drop owner identity if two boxes overlap heavily
+  const OVERLAP_RESET_IOU = 0.2;    // Drop both identities if two boxes overlap more than 0.2 IoU
+  const OWNER_REVERIFY_MAX_AGE_MS = 2000; // Re-verify every owner track at least every 2 seconds
+  const OWNER_RECHECK_MIN_SCORE = 0.30;   // Score below 0.30 counts as failed re-check
+  const OWNER_RECHECK_FAIL_COUNT = 2;     // 2 failed re-checks in a row remove owner status
+  const ENROLL_PAIRWISE_MIN_SIM = 0.5;    // Minimum pairwise cosine similarity for 3 enroll samples
   const OWNER_ID = "OWNER-001";
   const ENROLL_STORAGE_KEY = "safetyzone_owner_face_v1";
-  const JPEG_QUALITY = 0.6;       // JPEG compression quality for /api/detect frames
+  const JPEG_QUALITY = 0.7;       // JPEG compression quality for /api/detect frames
   const SNAPSHOT_WIDTH = 640;     // Snapshot width for downloads and Discord alerts
-  const SNAPSHOT_QUALITY = 0.8;   // JPEG compression quality for alert snapshots
+  const SNAPSHOT_QUALITY = 0.75;  // JPEG compression quality for alert snapshots
+  const MAX_DETECT_BYTES = 3500 * 1024; // Stay well under Vercel's 4.5 MB request limit
+  const MAX_NOTIFY_BYTES = 950 * 1024;  // Keep alert snapshots under 1 MB for Discord & Vercel
   const NOTIFY_TIMEOUT_MS = 9000; // Abort /api/notify if no response within 9s
   const NOTIFY_RETRY_DELAY_MS = 1500; // Retry /api/notify once after 1.5s on network/5xx error
   const DEFAULT_LIVE_CONFIDENCE = 0.5;
@@ -49,11 +57,11 @@
   const RECORD_URL_REVOKE_MS = 30000; // Revoke object URL 30s after download
 
   // Colors matching the CSS palette
-  const COLOR_ALERT = "#c8372d";
-  const COLOR_ZONE_FILL = "rgba(200, 55, 45, 0.20)";
-  const COLOR_BOX_SAFE = "#d9a441";
-  const COLOR_BOX_OWNER = "#2e8b57";
-  const COLOR_TEXT_DARK = "#1f2328";
+  const COLOR_ALERT = "#b42318";
+  const COLOR_ZONE_FILL = "rgba(180, 35, 24, 0.20)";
+  const COLOR_BOX_SAFE = "#ffb703";
+  const COLOR_BOX_OWNER = "#2e7d4f";
+  const COLOR_TEXT_DARK = "#2b2118";
   const COLOR_TEXT_LIGHT = "#ffffff";
 
   // DOM elements
@@ -590,27 +598,27 @@
         ? `person ${Math.round(box.confidence * 100)}% IN ZONE`
         : `person ${Math.round(box.confidence * 100)}%`;
       if (isOwnerEnrolled()) {
+        const hasScore = typeof box._faceScore === "number" && box._faceScore > 0;
+        const scoreStr = hasScore ? box._faceScore.toFixed(2) : "";
         if (isOwner) {
-          label = `Safe: ${ownerProfile.name}`;
-        } else if (box.in_zone && box._identity === "checking") {
+          label = scoreStr ? `Safe: ${ownerProfile.name} ${scoreStr}` : `Safe: ${ownerProfile.name}`;
+        } else if (box._identity === "checking") {
           label = "Checking...";
         } else if (box.in_zone && box._identity === "unknown") {
-          label = "Unknown person IN ZONE";
+          label = scoreStr ? `Unknown person IN ZONE ${scoreStr}` : "Unknown person IN ZONE";
         } else if (box.in_zone && box._identity === "unverified") {
           label = "Unverified person IN ZONE";
+        } else if (box._identity === "unknown") {
+          label = scoreStr ? `Unknown person ${scoreStr}` : "Unknown person";
         }
       }
       ctx.font = "12px system-ui, Segoe UI, Arial, sans-serif";
       const textWidth = ctx.measureText(label).width;
       const tagY = Math.max(16, y1);
 
-      ctx.fillStyle = isOwner
-        ? COLOR_BOX_OWNER
-        : box.in_zone
-        ? COLOR_ALERT
-        : COLOR_TEXT_DARK;
+      ctx.fillStyle = COLOR_TEXT_DARK;
       ctx.fillRect(x1, tagY - 16, textWidth + 8, 16);
-      ctx.fillStyle = isOwner ? COLOR_TEXT_DARK : COLOR_TEXT_LIGHT;
+      ctx.fillStyle = COLOR_TEXT_LIGHT;
       ctx.fillText(label, x1 + 4, tagY - 4);
 
       // Bottom-center point used for polygon test
@@ -816,23 +824,36 @@
     }).then(waitForPaintedFrame);
   }
 
+  async function captureDetectFrameBlob() {
+    const targetWidth = Math.min(MAX_FRAME_WIDTH, video.videoWidth);
+    const targetHeight = Math.max(
+      1,
+      Math.round((targetWidth / video.videoWidth) * video.videoHeight)
+    );
+    captureCanvas.width = targetWidth;
+    captureCanvas.height = targetHeight;
+    captureCtx.drawImage(video, 0, 0, targetWidth, targetHeight);
+    let blob = await new Promise((resolve) =>
+      captureCanvas.toBlob(resolve, "image/jpeg", JPEG_QUALITY)
+    );
+    if (blob && blob.size > MAX_DETECT_BYTES) {
+      blob = await new Promise((resolve) =>
+        captureCanvas.toBlob(resolve, "image/jpeg", 0.5)
+      );
+    }
+    return blob;
+  }
+
   async function detectCurrentFrame(timeoutMs) {
     const controller = new AbortController();
     const timeoutId = setTimeout(() => controller.abort(), timeoutMs);
     try {
-      const maxW = isOwnerEnrolled() ? ENROLLED_FRAME_WIDTH : MAX_FRAME_WIDTH;
-      const targetWidth = Math.min(maxW, video.videoWidth);
-      const targetHeight = Math.max(
-        1,
-        Math.round((targetWidth / video.videoWidth) * video.videoHeight)
-      );
-      captureCanvas.width = targetWidth;
-      captureCanvas.height = targetHeight;
-      captureCtx.drawImage(video, 0, 0, targetWidth, targetHeight);
-      const blob = await new Promise((resolve) =>
-        captureCanvas.toBlob(resolve, "image/jpeg", JPEG_QUALITY)
-      );
+      const blob = await captureDetectFrameBlob();
       if (!blob) return null;
+      if (blob.size > MAX_DETECT_BYTES) {
+        setServerHint("Frame is too large for the server. Reduce camera resolution.");
+        return null;
+      }
       const formData = new FormData();
       formData.append("file", blob, "frame.jpg");
       formData.append("zone", JSON.stringify(zonePoints));
@@ -845,6 +866,10 @@
         body: formData,
         signal: controller.signal,
       });
+      if (response.status === 413) {
+        setServerHint("Frame is too large for the server.");
+        return null;
+      }
       if (!response.ok) return null;
       return await response.json();
     } catch (err) {
@@ -934,6 +959,8 @@
         alert: latestAlert,
         apiMs: data ? apiMs : "",
         ok: Boolean(data),
+        personType: isOwnerEnrolled() ? lastFaceDebugStatus : "person",
+        faceScore: isOwnerEnrolled() && lastFaceDebugSim > 0 ? lastFaceDebugSim.toFixed(3) : "",
       });
       if (analysisProgressEl) {
         const fraction = duration > 0 ? Math.min(1, frameTime / duration) : 0;
@@ -1001,10 +1028,19 @@
       lines.push(`${escapeCsvCell(key)},${escapeCsvCell(value)}`);
     });
     lines.push("");
-    lines.push("video_time_s,people,in_zone,alert,api_ms,frame_ok,person_type");
+    lines.push("video_time_s,people,in_zone,alert,api_ms,frame_ok,person_type,face_score");
     analysisLog.forEach((row) => {
       lines.push(
-        [row.t.toFixed(2), row.people, row.inZone, row.alert, row.apiMs, row.ok, row.personType || "person"].join(",")
+        [
+          row.t.toFixed(2),
+          row.people,
+          row.inZone,
+          row.alert,
+          row.apiMs,
+          row.ok,
+          escapeCsvCell(row.personType || "person"),
+          escapeCsvCell(row.faceScore || ""),
+        ].join(",")
       );
     });
     const blob = new Blob([lines.join("\n")], { type: "text/csv;charset=utf-8;" });
@@ -1044,7 +1080,7 @@
       updateSendAlertHint();
 
       alertsToTrigger.forEach((item) => {
-        handleViolationAlert(1, item.caption, item.personType);
+        handleViolationAlert(1, item.caption, item.personType, item.faceScore);
       });
       return;
     }
@@ -1163,21 +1199,13 @@
     const timeoutId = setTimeout(() => controller.abort(), API_TIMEOUT_MS);
 
     try {
-      const maxW = isOwnerEnrolled() ? ENROLLED_FRAME_WIDTH : MAX_FRAME_WIDTH;
-      const targetWidth = Math.min(maxW, video.videoWidth);
-      const targetHeight = Math.max(
-        1,
-        Math.round((targetWidth / video.videoWidth) * video.videoHeight)
-      );
-
-      captureCanvas.width = targetWidth;
-      captureCanvas.height = targetHeight;
-      captureCtx.drawImage(video, 0, 0, targetWidth, targetHeight);
-
-      const blob = await new Promise((resolve) =>
-        captureCanvas.toBlob(resolve, "image/jpeg", JPEG_QUALITY)
-      );
+      const blob = await captureDetectFrameBlob();
       if (!blob) return;
+      if (blob.size > MAX_DETECT_BYTES) {
+        setServerHint("Frame is too large for the server.");
+        applyMissTolerance();
+        return;
+      }
 
       const formData = new FormData();
       formData.append("file", blob, "frame.jpg");
@@ -1195,6 +1223,12 @@
       });
 
       lastApiMs = Math.round(performance.now() - apiStart);
+
+      if (response.status === 413) {
+        setServerHint("Frame is too large for the server.");
+        applyMissTolerance();
+        return;
+      }
 
       if (!response.ok) {
         console.warn("Detection request failed:", response.status);
@@ -1244,14 +1278,21 @@
   }
 
   function updateStatusUI(isAlert) {
+    const isChecking =
+      !isAlert &&
+      isOwnerEnrolled() &&
+      latestBoxes.some((b) => b._identity === "checking");
+    statusValue.classList.remove("status-safe", "status-alert", "status-checking");
     if (isAlert) {
       statusValue.textContent = "ALERT";
-      statusValue.classList.remove("status-safe");
       statusValue.classList.add("status-alert");
       viewport.classList.add("is-alert");
+    } else if (isChecking) {
+      statusValue.textContent = "CHECKING";
+      statusValue.classList.add("status-checking");
+      viewport.classList.remove("is-alert");
     } else {
       statusValue.textContent = "SAFE";
-      statusValue.classList.remove("status-alert");
       statusValue.classList.add("status-safe");
       viewport.classList.remove("is-alert");
     }
@@ -1302,6 +1343,45 @@
     return new Blob([bytes], { type: mime });
   }
 
+  async function shrinkSnapshotIfNeeded(blob) {
+    if (!blob || blob.size <= MAX_NOTIFY_BYTES) return blob;
+    try {
+      const url = URL.createObjectURL(blob);
+      try {
+        const img = await new Promise((resolve, reject) => {
+          const el = new Image();
+          el.onload = () => resolve(el);
+          el.onerror = reject;
+          el.src = url;
+        });
+        let w = Math.min(640, img.naturalWidth || 640);
+        let h = Math.max(1, Math.round((w / (img.naturalWidth || w)) * (img.naturalHeight || 480)));
+        const tempCanvas = document.createElement("canvas");
+        const tempCtx = tempCanvas.getContext("2d");
+        for (const quality of [0.65, 0.5, 0.35]) {
+          tempCanvas.width = w;
+          tempCanvas.height = h;
+          tempCtx.drawImage(img, 0, 0, w, h);
+          const candidate = await new Promise((resolve) =>
+            tempCanvas.toBlob(resolve, "image/jpeg", quality)
+          );
+          if (candidate && candidate.size <= MAX_NOTIFY_BYTES) {
+            return candidate;
+          }
+          w = Math.max(320, Math.round(w * 0.75));
+          h = Math.max(180, Math.round(h * 0.75));
+        }
+        return await new Promise((resolve) =>
+          tempCanvas.toBlob(resolve, "image/jpeg", 0.3)
+        );
+      } finally {
+        URL.revokeObjectURL(url);
+      }
+    } catch {
+      return blob;
+    }
+  }
+
   async function postNotifyOnce(blob, filename, caption) {
     const token = window.__szGetAccessToken ? window.__szGetAccessToken() : null;
     if (!token) {
@@ -1312,11 +1392,20 @@
       };
     }
 
+    const uploadBlob = await shrinkSnapshotIfNeeded(blob);
+    if (!uploadBlob || uploadBlob.size > MAX_NOTIFY_BYTES) {
+      return {
+        ok: false,
+        retryable: false,
+        statusText: "FAILED (snapshot too large for free tier limit)",
+      };
+    }
+
     const controller = new AbortController();
     const timeoutId = setTimeout(() => controller.abort(), NOTIFY_TIMEOUT_MS);
     try {
       const formData = new FormData();
-      formData.append("snapshot", blob, filename);
+      formData.append("snapshot", uploadBlob, filename);
       formData.append("caption", caption);
 
       const response = await fetch("/api/notify", {
@@ -1417,7 +1506,7 @@
     return thumbCanvas ? thumbCanvas.toDataURL("image/jpeg", 0.6) : "";
   }
 
-  function handleViolationAlert(inZoneCount, captionOverride = "", personType = "person") {
+  function handleViolationAlert(inZoneCount, captionOverride = "", personType = "person", faceScore = null) {
     const now = Date.now();
     const inAnalysis = analysisRunning;
     const videoTime = inAnalysis ? Number(video.currentTime.toFixed(2)) : null;
@@ -1469,6 +1558,7 @@
       violations: inZoneCount,
       message: captionOverride || defaultMsg,
       personType: personType || "person",
+      faceScore: faceScore !== null && faceScore !== undefined ? Number(faceScore).toFixed(3) : "",
       thumbnail,
       videoTime,
     };
@@ -1640,15 +1730,6 @@
     violationTotal = 0;
     saveEvents(events);
     renderEvents();
-
-    if (window.__szSaveEvent) {
-      window.__szSaveEvent({
-        event_time: timeLabel,
-        person_type: entry.personType,
-        source: sourceType || "camera",
-        video_time_s: videoTime,
-      });
-    }
   }
 
   function escapeCsvCell(value) {
@@ -1659,7 +1740,15 @@
   function downloadCsv() {
     if (events.length === 0) return;
 
-    const header = ["timestamp", "time", "video_time_s", "violations_in_frame", "person_type", "message"];
+    const header = [
+      "timestamp",
+      "time",
+      "video_time_s",
+      "violations_in_frame",
+      "person_type",
+      "face_score",
+      "message",
+    ];
     const rows = events.map((ev) =>
       [
         escapeCsvCell(ev.timestamp),
@@ -1667,6 +1756,7 @@
         escapeCsvCell(ev.videoTime !== null && ev.videoTime !== undefined ? ev.videoTime : ""),
         escapeCsvCell(ev.violations),
         escapeCsvCell(ev.personType || "person"),
+        escapeCsvCell(ev.faceScore !== undefined ? ev.faceScore : ""),
         escapeCsvCell(ev.message),
       ].join(",")
     );
@@ -1776,10 +1866,10 @@
       const barText = `${latestAlert ? "ALERT" : "SAFE"}  ${formatTime24(new Date())}  Violations: ${violationTotal}`;
       recordCtx.font = "600 13px system-ui, 'Segoe UI', Arial, sans-serif";
       const textWidth = recordCtx.measureText(barText).width;
-      recordCtx.fillStyle = "rgba(18, 20, 22, 0.85)";
+      recordCtx.fillStyle = COLOR_TEXT_DARK;
       recordCtx.fillRect(8, 8, textWidth + 16, 26);
 
-      recordCtx.fillStyle = latestAlert ? COLOR_ALERT : "#2e8b57";
+      recordCtx.fillStyle = latestAlert ? COLOR_ALERT : COLOR_BOX_OWNER;
       recordCtx.fillText(latestAlert ? "ALERT" : "SAFE", 16, 25);
       const statusWidth = recordCtx.measureText(latestAlert ? "ALERT" : "SAFE").width;
       recordCtx.fillStyle = COLOR_TEXT_LIGHT;
@@ -1916,11 +2006,41 @@
     }
   }
 
+  function isMonitorActive() {
+    return Boolean(
+      cameraActive ||
+        currentStream ||
+        systemRunning ||
+        analysisRunning ||
+        (mediaRecorder && mediaRecorder.state === "recording")
+    );
+  }
+
+  function stopMonitorCleanly() {
+    if (systemRunning) stopSystem();
+    stopCurrentSource();
+  }
+
+  if (window.SZCommon && typeof window.SZCommon.setBeforeNavigateGuard === "function") {
+    window.SZCommon.setBeforeNavigateGuard(async () => {
+      if (!isMonitorActive()) return true;
+      const ok = window.confirm("Leaving this page will stop the camera.");
+      if (ok) {
+        stopMonitorCleanly();
+      }
+      return ok;
+    });
+  }
+
   window.addEventListener("beforeunload", (event) => {
-    if (mediaRecorder && mediaRecorder.state === "recording") {
+    if (isMonitorActive()) {
       event.preventDefault();
-      event.returnValue = "";
+      event.returnValue = "Leaving this page will stop the camera.";
     }
+  });
+
+  window.addEventListener("pagehide", () => {
+    stopMonitorCleanly();
   });
 
   btnCloseZone.addEventListener("click", closeZone);
@@ -2100,18 +2220,20 @@
     updateDebugLine();
   }
 
-  function setEnrollStatus(msg) {
+  function setEnrollStatus(msg, isError = false) {
     if (!enrollStatusEl) return;
     if (msg) {
       enrollStatusEl.textContent = msg;
       enrollStatusEl.hidden = false;
+      enrollStatusEl.classList.toggle("hint-error", Boolean(isError));
     } else {
       enrollStatusEl.textContent = "";
       enrollStatusEl.hidden = true;
+      enrollStatusEl.classList.remove("hint-error");
     }
   }
 
-  function updateEnrollUI() {
+  function updateEnrollUI(preserveStatus = false) {
     const enrolled = isOwnerEnrolled();
     if (enrollBadgeEl) {
       enrollBadgeEl.hidden = !enrolled;
@@ -2126,10 +2248,26 @@
         enrollInProgress || !(chkFaceConsent && chkFaceConsent.checked);
     }
     if (enrolled) {
-      setEnrollStatus(`${OWNER_ID} • ${ownerProfile.name} (enrolled)`);
-    } else if (!enrollInProgress) {
-      setEnrollStatus("");
+      setEnrollStatus(`${OWNER_ID} • ${ownerProfile.name} (enrolled)`, false);
+    } else if (!enrollInProgress && !preserveStatus) {
+      setEnrollStatus("", false);
     }
+  }
+
+  function cosineSimilarity(a, b) {
+    if (!Array.isArray(a) || !Array.isArray(b) || a.length === 0 || a.length !== b.length) {
+      return 0;
+    }
+    let dot = 0;
+    let normA = 0;
+    let normB = 0;
+    for (let i = 0; i < a.length; i += 1) {
+      dot += a[i] * b[i];
+      normA += a[i] * a[i];
+      normB += b[i] * b[i];
+    }
+    const denom = Math.sqrt(normA) * Math.sqrt(normB);
+    return denom > 0 ? dot / denom : 0;
   }
 
   async function captureEnrollSample() {
@@ -2161,22 +2299,23 @@
   async function enrollFaceFlow() {
     if (enrollInProgress) return;
     if (!(chkFaceConsent && chkFaceConsent.checked)) {
-      setEnrollStatus("Check the consent box first.");
+      setEnrollStatus("Check the consent box first.", true);
       return;
     }
     const name = inputOwnerName ? inputOwnerName.value.trim() : "";
     if (!name) {
-      setEnrollStatus("Enter your name first.");
+      setEnrollStatus("Enter your name first.", true);
       if (inputOwnerName) inputOwnerName.focus();
       return;
     }
     if (video.videoWidth === 0 || video.videoHeight === 0) {
-      setEnrollStatus("Start camera or load a video first.");
+      setEnrollStatus("Start camera or load a video first.", true);
       return;
     }
 
     enrollInProgress = true;
-    updateEnrollUI();
+    let hadError = false;
+    updateEnrollUI(true);
     const prompts = [
       "Sample 1/3: Look straight at the camera...",
       "Sample 2/3: Turn slightly left...",
@@ -2186,23 +2325,40 @@
 
     try {
       for (let i = 0; i < prompts.length; i += 1) {
-        setEnrollStatus(prompts[i]);
+        setEnrollStatus(prompts[i], false);
         await new Promise((r) => setTimeout(r, 900));
         const emb = await captureEnrollSample();
         embeddings.push(emb);
       }
+
+      // Check pairwise cosine similarity across all 3 samples
+      for (let i = 0; i < embeddings.length; i += 1) {
+        for (let j = i + 1; j < embeddings.length; j += 1) {
+          if (cosineSimilarity(embeddings[i], embeddings[j]) < ENROLL_PAIRWISE_MIN_SIM) {
+            hadError = true;
+            setEnrollStatus(
+              "The 3 photos do not look like the same person. Please enroll again alone, in good light.",
+              true
+            );
+            return;
+          }
+        }
+      }
+
       const profile = { id: OWNER_ID, name, embeddings };
       if (!saveOwnerProfile(profile)) {
-        setEnrollStatus("Could not save to localStorage.");
+        hadError = true;
+        setEnrollStatus("Could not save to localStorage.", true);
         return;
       }
       ownerProfile = profile;
       trackedPeople = [];
     } catch (err) {
-      setEnrollStatus(err.message || "Enrollment failed.");
+      hadError = true;
+      setEnrollStatus(err.message || "Enrollment failed.", true);
     } finally {
       enrollInProgress = false;
-      updateEnrollUI();
+      updateEnrollUI(hadError);
     }
   }
 
@@ -2220,7 +2376,7 @@
   }
 
   function updateTrackedPeople(boxes) {
-    const now = Date.now();
+    const now = analysisRunning ? Math.round((video.currentTime || 0) * 1000) : Date.now();
     const usedTrackIds = new Set();
     const nextTracks = [];
     const alertsToTrigger = [];
@@ -2228,11 +2384,11 @@
     let debugStatus = "none";
     let debugSim = 0;
 
-    // Check heavy overlap between any two boxes in this frame
+    // Check if any two boxes overlap by more than OVERLAP_RESET_IOU (0.2)
     const heavyOverlap = new Set();
     for (let i = 0; i < boxes.length; i += 1) {
       for (let j = i + 1; j < boxes.length; j += 1) {
-        if (computeIoU(boxes[i], boxes[j]) >= OVERLAP_RESET_IOU) {
+        if (computeIoU(boxes[i], boxes[j]) > OVERLAP_RESET_IOU) {
           heavyOverlap.add(i);
           heavyOverlap.add(j);
         }
@@ -2245,7 +2401,7 @@
       trackedPeople.forEach((tr) => {
         if (usedTrackIds.has(tr.id)) return;
         const iou = computeIoU(box, tr.box);
-        if (iou >= bestIou) {
+        if (iou > bestIou) {
           bestIou = iou;
           bestTrack = tr;
         }
@@ -2257,15 +2413,23 @@
             id: nextTrackId++,
             box,
             identity: "checking",
+            ownerStreak: 0,
             unknownStreak: 0,
+            recheckFailStreak: 0,
+            lastVerifiedAt: null,
+            lastScore: 0,
             firstNoFaceAt: null,
             alertedInZone: false,
           };
-      if (bestTrack) usedTrackIds.add(bestTrack.id);
-
-      if (heavyOverlap.has(idx) && track.identity === "owner") {
-        track.identity = "checking";
-        track.firstNoFaceAt = now;
+      if (bestTrack) {
+        usedTrackIds.add(bestTrack.id);
+        // Keep owner identity only while IoU with previous box stays above 0.5
+        if (track.identity === "owner" && bestIou <= OWNER_TRACK_MIN_IOU) {
+          track.identity = "checking";
+          track.ownerStreak = 0;
+          track.recheckFailStreak = 0;
+          track.lastVerifiedAt = null;
+        }
       }
 
       const faceStatus = box.face_status || "no_face";
@@ -2273,20 +2437,40 @@
       debugStatus = faceStatus;
       debugSim = sim;
 
-      if (track.identity !== "owner") {
+      if (heavyOverlap.has(idx)) {
+        // Two boxes overlap > 0.2 IoU: drop both identities and verify again
+        track.identity = "checking";
+        track.ownerStreak = 0;
+        track.unknownStreak = 0;
+        track.recheckFailStreak = 0;
+        track.lastVerifiedAt = null;
+        track.lastScore = 0;
+        track.firstNoFaceAt = box.in_zone ? now : null;
+      } else if (track.identity !== "owner") {
         if (faceStatus === "owner") {
-          track.identity = "owner";
+          track.ownerStreak += 1;
           track.unknownStreak = 0;
           track.firstNoFaceAt = null;
+          track.lastScore = sim;
+          if (track.ownerStreak >= OWNER_CONFIRM_COUNT) {
+            track.identity = "owner";
+            track.lastVerifiedAt = now;
+            track.recheckFailStreak = 0;
+          } else {
+            track.identity = "checking";
+          }
         } else if (faceStatus === "unknown") {
+          track.ownerStreak = 0;
           track.unknownStreak += 1;
           track.firstNoFaceAt = null;
+          track.lastScore = sim;
           if (track.unknownStreak >= UNKNOWN_CONFIRM_COUNT) {
             track.identity = "unknown";
           } else {
             track.identity = "checking";
           }
         } else {
+          track.ownerStreak = 0;
           track.unknownStreak = 0;
           if (box.in_zone) {
             if (track.firstNoFaceAt === null) {
@@ -2300,6 +2484,38 @@
           } else {
             track.firstNoFaceAt = null;
             track.identity = "checking";
+          }
+        }
+      } else {
+        // Already "owner": re-verify at least every 2 seconds;
+        // 2 re-checks in a row returning "unknown" or score < 0.30 remove owner status immediately.
+        if (faceStatus === "owner" && sim >= OWNER_RECHECK_MIN_SCORE) {
+          track.lastVerifiedAt = now;
+          track.recheckFailStreak = 0;
+          track.lastScore = sim;
+        } else if (
+          faceStatus === "unknown" ||
+          (faceStatus !== "no_face" && sim < OWNER_RECHECK_MIN_SCORE)
+        ) {
+          track.recheckFailStreak += 1;
+          track.lastScore = sim;
+          if (track.recheckFailStreak >= OWNER_RECHECK_FAIL_COUNT) {
+            track.identity = "unknown";
+            track.ownerStreak = 0;
+            track.unknownStreak = UNKNOWN_CONFIRM_COUNT;
+            track.recheckFailStreak = 0;
+            track.lastVerifiedAt = null;
+          }
+        } else {
+          // faceStatus === "no_face"
+          const ageMs =
+            track.lastVerifiedAt === null ? OWNER_REVERIFY_MAX_AGE_MS : Math.max(0, now - track.lastVerifiedAt);
+          if (ageMs >= OWNER_REVERIFY_MAX_AGE_MS) {
+            track.identity = "checking";
+            track.ownerStreak = 0;
+            track.recheckFailStreak = 0;
+            track.lastVerifiedAt = null;
+            track.firstNoFaceAt = box.in_zone ? now : null;
           }
         }
       }
@@ -2317,11 +2533,16 @@
           alertsToTrigger.push({
             caption,
             personType: track.identity,
+            faceScore: track.lastScore > 0 ? track.lastScore : sim,
           });
         }
       }
 
       box._identity = track.identity;
+      box._faceScore =
+        track.identity === "owner" && faceStatus === "no_face"
+          ? track.lastScore
+          : sim;
       nextTracks.push(track);
     });
 
@@ -2354,15 +2575,20 @@
 (() => {
   "use strict";
 
-  // Named constants for auth, routing, and guided tour
-  const OWNER_STORAGE_KEY = "safetyzone_owner_profile_v1";
-  const TOUR_GUEST_DISMISSED_KEY = "safetyzone_tour_guest_done_v1";
-  const MIN_RESET_PASSWORD_LENGTH = 8;
-  const AUTH_ROUTES = ["welcome", "login", "signup", "forgot", "reset"];
-  const APP_ROUTES = ["app", "history", "settings", "help"];
-  const ALL_ROUTES = [...AUTH_ROUTES, ...APP_ROUTES];
+  const {
+    $,
+    TOUR_REPLAY_KEY,
+    DB_UNREACHABLE_MSG,
+    initPage,
+    getAccessToken,
+    getSupabaseClient,
+    showMessage,
+    navigateWithGuard,
+  } = window.SZCommon;
 
-  // Guided tour steps (8 steps, runs on #app only)
+  const TOUR_GUEST_DISMISSED_KEY = "safetyzone_tour_guest_done_v1";
+
+  // Guided tour steps (8 steps, runs on /app only)
   const TOUR_STEPS = [
     {
       selector: "#view-app",
@@ -2406,22 +2632,15 @@
     },
   ];
 
-  // State
-  let supabaseClient = null;
   let currentSession = null;
   let currentProfile = null;
-  let isGuestMode = false;
-  let recoveryMode = false;
-  let historyEventsCache = [];
   let tourIndex = 0;
   let missingWebhookNotified = false;
 
-  // Expose helpers for the main monitor module
-  window.__szGetAccessToken = () =>
-    currentSession && currentSession.access_token ? currentSession.access_token : null;
+  window.__szGetAccessToken = () => getAccessToken();
 
   window.__szSaveEvent = async (eventPayload) => {
-    const token = window.__szGetAccessToken();
+    const token = getAccessToken();
     if (!token) return;
     try {
       await fetch("/api/events", {
@@ -2440,729 +2659,10 @@
   window.__szShowMissingWebhookOnce = () => {
     if (missingWebhookNotified) return;
     missingWebhookNotified = true;
-    const banner = document.getElementById("missing-webhook-banner");
+    const banner = $("missing-webhook-banner");
     if (banner) banner.hidden = false;
   };
 
-  const $ = (id) => document.getElementById(id);
-
-  function showMessage(el, text, isError = false) {
-    if (!el) return;
-    el.textContent = text;
-    el.hidden = !text;
-    el.classList.toggle("hint-error", Boolean(isError));
-  }
-
-  function hasAccessToApp() {
-    return Boolean((currentSession && currentSession.user) || isGuestMode);
-  }
-
-  function getRouteFromHash() {
-    const raw = (window.location.hash || "").replace(/^#\/?/, "").trim().toLowerCase();
-    return ALL_ROUTES.includes(raw) ? raw : "";
-  }
-
-  function navigate(route) {
-    if (window.location.hash !== `#${route}`) {
-      window.location.hash = `#${route}`;
-    } else {
-      renderRoute();
-    }
-  }
-
-  function updateHeaderAndNav(activeRoute) {
-    const headerNav = $("header-nav");
-    const mobileNav = $("mobile-bottom-nav");
-    const brandLink = $("brand-link");
-    const userNameEl = $("header-user-name");
-    const logoutBtn = $("btn-logout");
-    const guestBanner = $("guest-banner");
-    const btnTestAlert = $("btn-test-alert");
-
-    const inAppArea = APP_ROUTES.includes(activeRoute);
-    if (headerNav) headerNav.hidden = !inAppArea;
-    if (mobileNav) mobileNav.hidden = !inAppArea;
-    if (brandLink) brandLink.setAttribute("href", hasAccessToApp() ? "#app" : "#welcome");
-
-    // Highlight active route button in both desktop header and phone bottom nav
-    document.querySelectorAll("[data-route]").forEach((btn) => {
-      const isMatch = btn.getAttribute("data-route") === activeRoute;
-      btn.classList.toggle("is-active-nav", isMatch);
-    });
-
-    if (currentSession && currentSession.user) {
-      const displayName =
-        (currentProfile && currentProfile.display_name) ||
-        currentSession.user.email ||
-        "Account";
-      if (userNameEl) userNameEl.textContent = displayName;
-      if (logoutBtn) logoutBtn.textContent = "Logout";
-      if (guestBanner) guestBanner.hidden = true;
-      if (btnTestAlert) btnTestAlert.disabled = false;
-    } else {
-      if (userNameEl) userNameEl.textContent = isGuestMode ? "Guest" : "Not signed in";
-      if (logoutBtn) logoutBtn.textContent = "Log in";
-      if (guestBanner) guestBanner.hidden = !isGuestMode;
-      if (btnTestAlert) btnTestAlert.disabled = isGuestMode;
-    }
-  }
-
-  function renderRoute() {
-    let route = getRouteFromHash();
-
-    if (recoveryMode) {
-      route = "reset";
-    } else if (!route) {
-      route = hasAccessToApp() ? "app" : "welcome";
-    }
-
-    // Protect app/history/settings/help unless logged in or guest
-    if (APP_ROUTES.includes(route) && !hasAccessToApp()) {
-      route = "welcome";
-      if (window.location.hash !== "#welcome") {
-        window.location.hash = "#welcome";
-        return;
-      }
-    }
-
-    // Close guided tour if navigating away from #app
-    if (route !== "app") {
-      closeTour(false);
-    }
-
-    // Show exactly ONE page at a time; hide all others without stopping camera/detection
-    ALL_ROUTES.forEach((name) => {
-      const el = $(`view-${name}`);
-      if (el) el.hidden = name !== route;
-    });
-
-    updateHeaderAndNav(route);
-
-    if (route === "settings") {
-      loadSettingsView();
-    } else if (route === "history") {
-      loadHistoryView();
-    }
-  }
-
-  function hasRecoveryParamsInUrl() {
-    const search = window.location.search || "";
-    const hash = window.location.hash || "";
-    return search.includes("type=recovery") || hash.includes("type=recovery");
-  }
-
-  async function initSupabase() {
-    const hadRecoveryParams = hasRecoveryParamsInUrl();
-    try {
-      const resp = await fetch("/api/config");
-      if (!resp.ok) return;
-      const cfg = await resp.json();
-      if (!cfg.supabaseUrl || !cfg.supabaseAnonKey || !window.supabase) {
-        return;
-      }
-
-      supabaseClient = window.supabase.createClient(cfg.supabaseUrl, cfg.supabaseAnonKey);
-
-      // Listen for auth events BEFORE touching the hash so Supabase reads recovery tokens
-      supabaseClient.auth.onAuthStateChange(async (event, session) => {
-        if (event === "PASSWORD_RECOVERY" || (hadRecoveryParams && session)) {
-          recoveryMode = true;
-          currentSession = session;
-          navigate("reset");
-          return;
-        }
-
-        currentSession = session;
-        if (session) {
-          isGuestMode = false;
-          await loadProfile();
-        } else {
-          currentProfile = null;
-        }
-        renderRoute();
-      });
-
-      const { data, error } = await supabaseClient.auth.getSession();
-      if (hadRecoveryParams && (error || !data || !data.session)) {
-        recoveryMode = true;
-        navigate("reset");
-        showMessage(
-          $("reset-message"),
-          "This password reset link is invalid or has expired. Request a new one.",
-          true
-        );
-        return;
-      }
-
-      currentSession = data ? data.session : null;
-      if (hadRecoveryParams && currentSession) {
-        recoveryMode = true;
-        navigate("reset");
-        return;
-      }
-
-      if (currentSession) {
-        await loadProfile();
-      }
-    } catch (err) {
-      console.error("Supabase initialization error:", err);
-    }
-  }
-
-  async function loadProfile() {
-    if (!supabaseClient || !currentSession || !currentSession.user) return;
-    try {
-      const { data } = await supabaseClient
-        .from("profiles")
-        .select("user_id, display_name, tour_done, admin_copy_consent")
-        .eq("user_id", currentSession.user.id)
-        .maybeSingle();
-
-      if (data) {
-        currentProfile = data;
-      } else {
-        const meta = currentSession.user.user_metadata || {};
-        const defaultName =
-          meta.display_name || currentSession.user.email?.split("@")[0] || "User";
-        const adminConsent = Boolean(meta.admin_copy_consent);
-        await supabaseClient.from("profiles").upsert({
-          user_id: currentSession.user.id,
-          display_name: defaultName,
-          tour_done: false,
-          admin_copy_consent: adminConsent,
-        });
-        currentProfile = {
-          user_id: currentSession.user.id,
-          display_name: defaultName,
-          tour_done: false,
-          admin_copy_consent: adminConsent,
-        };
-      }
-
-      if (currentProfile && !currentProfile.tour_done && getRouteFromHash() === "app") {
-        startTour(false);
-      }
-    } catch (err) {
-      console.error("Profile load error:", err);
-    }
-  }
-
-  // Format Supabase auth errors into short plain messages
-  function formatAuthError(error) {
-    if (!error) return "Authentication failed. Try again.";
-    console.error("Auth error:", error);
-    const msg = String(error.message || "").toLowerCase();
-    if (msg.includes("invalid login credentials")) {
-      return "Wrong email or password.";
-    }
-    if (msg.includes("email not confirmed")) {
-      return "Please confirm your email first, then log in.";
-    }
-    if (
-      msg.includes("failed to fetch") ||
-      msg.includes("networkerror") ||
-      msg.includes("network")
-    ) {
-      return "Cannot reach the server. Try again.";
-    }
-    return error.message || "Authentication failed. Try again.";
-  }
-
-  // Login form
-  const formLogin = $("form-login");
-  if (formLogin) {
-    formLogin.addEventListener("submit", async (e) => {
-      e.preventDefault();
-      const msgEl = $("login-message");
-      if (!supabaseClient) {
-        showMessage(msgEl, "Cannot reach the server. Try again.", true);
-        return;
-      }
-      const email = $("login-email").value.trim().toLowerCase();
-      const password = $("login-password").value;
-      if (!email || !password) {
-        showMessage(msgEl, "Enter your email and password.", true);
-        return;
-      }
-
-      showMessage(msgEl, "Logging in...");
-      try {
-        const { data, error } = await supabaseClient.auth.signInWithPassword({
-          email,
-          password,
-        });
-        if (error) {
-          showMessage(msgEl, formatAuthError(error), true);
-          return;
-        }
-        currentSession = data.session;
-        isGuestMode = false;
-        missingWebhookNotified = false;
-        await loadProfile();
-        showMessage(msgEl, "");
-        navigate("app");
-      } catch (err) {
-        console.error("Login exception:", err);
-        showMessage(msgEl, "Cannot reach the server. Try again.", true);
-      }
-    });
-  }
-
-  // Sign up form
-  const formSignup = $("form-signup");
-  if (formSignup) {
-    formSignup.addEventListener("submit", async (e) => {
-      e.preventDefault();
-      const msgEl = $("signup-message");
-      if (!supabaseClient) {
-        showMessage(msgEl, "Cannot reach the server. Try again.", true);
-        return;
-      }
-      const name = $("signup-name").value.trim();
-      const email = $("signup-email").value.trim().toLowerCase();
-      const password = $("signup-password").value;
-      const repeat = $("signup-password-repeat").value;
-      const consent = $("chk-signup-consent").checked;
-      const adminCopyConsent = Boolean($("chk-admin-copy-consent")?.checked);
-
-      if (!name || !email) {
-        showMessage(msgEl, "Enter your name and email.", true);
-        return;
-      }
-      if (!consent) {
-        showMessage(msgEl, "Please accept the camera and face data consent.", true);
-        return;
-      }
-      if (!adminCopyConsent) {
-        showMessage(
-          msgEl,
-          "Please tick the administrator Discord copy agreement to create an account.",
-          true
-        );
-        return;
-      }
-      if (password.length < 6) {
-        showMessage(msgEl, "Password must be at least 6 characters.", true);
-        return;
-      }
-      if (password !== repeat) {
-        showMessage(msgEl, "Passwords do not match.", true);
-        return;
-      }
-
-      showMessage(msgEl, "Creating account...");
-      try {
-        const { data, error } = await supabaseClient.auth.signUp({
-          email,
-          password,
-          options: {
-            data: {
-              display_name: name,
-              admin_copy_consent: adminCopyConsent,
-            },
-          },
-        });
-        if (error) {
-          showMessage(msgEl, formatAuthError(error), true);
-          return;
-        }
-        if (data && data.session) {
-          currentSession = data.session;
-          isGuestMode = false;
-          await loadProfile();
-          showMessage(msgEl, "");
-          navigate("app");
-        } else {
-          if ($("login-email")) $("login-email").value = email;
-          showMessage($("login-message"), "Account created. Please log in.");
-          navigate("login");
-        }
-      } catch (err) {
-        console.error("Sign up exception:", err);
-        showMessage(msgEl, "Cannot reach the server. Try again.", true);
-      }
-    });
-  }
-
-  // Forgot password form (#forgot)
-  const formForgot = $("form-forgot");
-  if (formForgot) {
-    formForgot.addEventListener("submit", async (e) => {
-      e.preventDefault();
-      const msgEl = $("forgot-message");
-      if (!supabaseClient) {
-        showMessage(msgEl, "Cannot reach the server. Try again.", true);
-        return;
-      }
-      const email = $("forgot-email").value.trim().toLowerCase();
-      if (!email) {
-        showMessage(msgEl, "Enter your email address.", true);
-        return;
-      }
-      showMessage(msgEl, "Sending reset email...");
-      try {
-        const { error } = await supabaseClient.auth.resetPasswordForEmail(email, {
-          redirectTo: `${window.location.origin}/`,
-        });
-        if (error) {
-          showMessage(msgEl, formatAuthError(error), true);
-        } else {
-          showMessage(msgEl, "Reset link sent. Check your email inbox.");
-        }
-      } catch (err) {
-        console.error("Forgot password exception:", err);
-        showMessage(msgEl, "Cannot reach the server. Try again.", true);
-      }
-    });
-  }
-
-  // Reset password form (#reset)
-  const formReset = $("form-reset");
-  if (formReset) {
-    formReset.addEventListener("submit", async (e) => {
-      e.preventDefault();
-      const msgEl = $("reset-message");
-      if (!supabaseClient) {
-        showMessage(msgEl, "Cannot reach the server. Try again.", true);
-        return;
-      }
-      if (!currentSession) {
-        showMessage(
-          msgEl,
-          "This reset link is invalid or expired. Request a new one.",
-          true
-        );
-        return;
-      }
-      const newPassword = $("reset-password").value;
-      const repeatPassword = $("reset-password-repeat").value;
-      if (newPassword.length < MIN_RESET_PASSWORD_LENGTH) {
-        showMessage(
-          msgEl,
-          `Password must be at least ${MIN_RESET_PASSWORD_LENGTH} characters.`,
-          true
-        );
-        return;
-      }
-      if (newPassword !== repeatPassword) {
-        showMessage(msgEl, "Passwords do not match.", true);
-        return;
-      }
-
-      showMessage(msgEl, "Updating password...");
-      try {
-        const { error } = await supabaseClient.auth.updateUser({ password: newPassword });
-        if (error) {
-          showMessage(
-            msgEl,
-            error.message || "Could not update password. The link may have expired.",
-            true
-          );
-          return;
-        }
-        recoveryMode = false;
-        await supabaseClient.auth.signOut();
-        currentSession = null;
-        currentProfile = null;
-        if (window.history && window.history.replaceState) {
-          window.history.replaceState(null, "", `${window.location.pathname}#login`);
-        }
-        showMessage($("login-message"), "Password changed. Please log in.");
-        renderRoute();
-      } catch (err) {
-        console.error("Password reset exception:", err);
-        showMessage(msgEl, "Cannot reach the server. Try again.", true);
-      }
-    });
-  }
-
-  // Guest button
-  $("btn-continue-guest")?.addEventListener("click", () => {
-    isGuestMode = true;
-    navigate("app");
-    if (!localStorage.getItem(TOUR_GUEST_DISMISSED_KEY)) {
-      setTimeout(() => startTour(false), 80);
-    }
-  });
-
-  // Navigation buttons (desktop header + mobile bottom bar + Back to app)
-  document.querySelectorAll("[data-route]").forEach((btn) => {
-    btn.addEventListener("click", () => {
-      const targetRoute = btn.getAttribute("data-route");
-      if (targetRoute) navigate(targetRoute);
-    });
-  });
-
-  document.querySelectorAll(".btn-back-app").forEach((btn) => {
-    btn.addEventListener("click", () => navigate("app"));
-  });
-
-  $("btn-replay-tour")?.addEventListener("click", () => {
-    navigate("app");
-    setTimeout(() => startTour(true), 80);
-  });
-
-  $("btn-logout")?.addEventListener("click", async () => {
-    if (currentSession && supabaseClient) {
-      await supabaseClient.auth.signOut();
-      currentSession = null;
-      currentProfile = null;
-      isGuestMode = false;
-      navigate("welcome");
-    } else {
-      isGuestMode = false;
-      navigate("login");
-    }
-  });
-
-  // Settings view
-  function updateConsentUI() {
-    const statusEl = $("admin-consent-status");
-    const btnWithdraw = $("btn-withdraw-admin-consent");
-    const btnGrant = $("btn-grant-admin-consent");
-    const enabled = Boolean(currentProfile && currentProfile.admin_copy_consent);
-    if (statusEl) {
-      statusEl.textContent = enabled
-        ? "Status: Enabled (alert snapshots are also sent to the administrator's Discord channel)."
-        : "Status: Withdrawn (administrator copy is stopped).";
-    }
-    if (btnWithdraw) btnWithdraw.hidden = !enabled;
-    if (btnGrant) btnGrant.hidden = enabled;
-  }
-
-  async function loadSettingsView() {
-    const guestNotice = $("settings-guest-notice");
-    const authContent = $("settings-auth-content");
-    const loggedIn = Boolean(currentSession && currentSession.user);
-    if (guestNotice) guestNotice.hidden = loggedIn;
-    if (authContent) authContent.hidden = !loggedIn;
-    if (!loggedIn) return;
-
-    const msgEl = $("settings-message");
-    showMessage(msgEl, "");
-    if ($("settings-display-name") && currentProfile) {
-      $("settings-display-name").value = currentProfile.display_name || "";
-    }
-    updateConsentUI();
-
-    const token = window.__szGetAccessToken();
-    if (!token) return;
-    try {
-      const resp = await fetch("/api/settings/webhook", {
-        headers: { Authorization: `Bearer ${token}` },
-      });
-      const data = await resp.json();
-      const hint = $("webhook-saved-hint");
-      if (hint) {
-        hint.textContent = data.has_webhook
-          ? `Saved webhook ending in ...${data.webhook_last6}`
-          : "No webhook saved.";
-      }
-    } catch {
-      showMessage(msgEl, "Could not load webhook status.", true);
-    }
-  }
-
-  $("btn-save-name")?.addEventListener("click", async () => {
-    const msgEl = $("settings-message");
-    if (!supabaseClient || !currentSession) return;
-    const name = $("settings-display-name").value.trim();
-    const { error } = await supabaseClient
-      .from("profiles")
-      .upsert({ user_id: currentSession.user.id, display_name: name });
-    if (error) {
-      showMessage(msgEl, "Could not save display name.", true);
-    } else {
-      if (currentProfile) currentProfile.display_name = name;
-      updateHeaderAndNav(getRouteFromHash() || "settings");
-      showMessage(msgEl, "Display name saved.");
-    }
-  });
-
-  $("btn-save-webhook")?.addEventListener("click", async () => {
-    const msgEl = $("settings-message");
-    const token = window.__szGetAccessToken();
-    if (!token) return;
-    const webhookUrl = $("settings-webhook-url").value.trim();
-    try {
-      const resp = await fetch("/api/settings/webhook", {
-        method: "POST",
-        headers: {
-          "Content-Type": "application/json",
-          Authorization: `Bearer ${token}`,
-        },
-        body: JSON.stringify({ webhook_url: webhookUrl }),
-      });
-      const data = await resp.json();
-      if (!resp.ok) {
-        showMessage(msgEl, data.error || "Could not save webhook.", true);
-        return;
-      }
-      $("settings-webhook-url").value = "";
-      $("webhook-saved-hint").textContent = `Saved webhook ending in ...${data.webhook_last6}`;
-      missingWebhookNotified = false;
-      const banner = $("missing-webhook-banner");
-      if (banner) banner.hidden = true;
-      showMessage(msgEl, "Discord webhook saved.");
-    } catch {
-      showMessage(msgEl, "Cannot reach the server. Try again.", true);
-    }
-  });
-
-  $("btn-remove-webhook")?.addEventListener("click", async () => {
-    const msgEl = $("settings-message");
-    const token = window.__szGetAccessToken();
-    if (!token) return;
-    try {
-      const resp = await fetch("/api/settings/webhook", {
-        method: "DELETE",
-        headers: { Authorization: `Bearer ${token}` },
-      });
-      if (!resp.ok) {
-        showMessage(msgEl, "Could not remove webhook.", true);
-        return;
-      }
-      $("webhook-saved-hint").textContent = "No webhook saved.";
-      showMessage(msgEl, "Webhook removed.");
-    } catch {
-      showMessage(msgEl, "Cannot reach the server. Try again.", true);
-    }
-  });
-
-  $("btn-settings-test-alert")?.addEventListener("click", () => {
-    const btn = $("btn-test-alert");
-    if (btn) btn.click();
-    showMessage($("settings-message"), "Test alert triggered. Check your Discord channel.");
-  });
-
-  async function setAdminCopyConsent(value) {
-    const msgEl = $("settings-message");
-    if (!supabaseClient || !currentSession) return;
-    const { error } = await supabaseClient
-      .from("profiles")
-      .upsert({ user_id: currentSession.user.id, admin_copy_consent: value });
-    if (error) {
-      showMessage(msgEl, "Could not update consent setting.", true);
-      return;
-    }
-    if (currentProfile) currentProfile.admin_copy_consent = value;
-    updateConsentUI();
-    showMessage(
-      msgEl,
-      value
-        ? "Administrator alert copy consent enabled."
-        : "Consent withdrawn. Administrator copies are stopped immediately."
-    );
-  }
-
-  $("btn-withdraw-admin-consent")?.addEventListener("click", () => setAdminCopyConsent(false));
-  $("btn-grant-admin-consent")?.addEventListener("click", () => setAdminCopyConsent(true));
-
-  $("btn-settings-delete-face")?.addEventListener("click", () => {
-    localStorage.removeItem(OWNER_STORAGE_KEY);
-    const delBtn = $("btn-delete-face");
-    if (delBtn && !delBtn.hidden) delBtn.click();
-    showMessage($("settings-message"), "Face data deleted from this browser.");
-  });
-
-  $("btn-delete-account-data")?.addEventListener("click", async () => {
-    const msgEl = $("settings-message");
-    if (!supabaseClient || !currentSession) return;
-    if (!window.confirm("Delete your saved events and profile data? This cannot be undone.")) {
-      return;
-    }
-    try {
-      await supabaseClient.from("events").delete().eq("user_id", currentSession.user.id);
-      await supabaseClient.from("profiles").delete().eq("user_id", currentSession.user.id);
-      localStorage.removeItem(OWNER_STORAGE_KEY);
-      showMessage(msgEl, "Your account data has been deleted.");
-    } catch {
-      showMessage(msgEl, "Could not delete account data.", true);
-    }
-  });
-
-  // History view
-  async function loadHistoryView() {
-    const guestNotice = $("history-guest-notice");
-    const authContent = $("history-auth-content");
-    const loggedIn = Boolean(currentSession && currentSession.user);
-    if (guestNotice) guestNotice.hidden = loggedIn;
-    if (authContent) authContent.hidden = !loggedIn;
-    if (!loggedIn) return;
-
-    const msgEl = $("history-message");
-    const token = window.__szGetAccessToken();
-    if (!token) return;
-    try {
-      const resp = await fetch("/api/events", {
-        headers: { Authorization: `Bearer ${token}` },
-      });
-      const data = await resp.json();
-      if (!resp.ok) {
-        showMessage(msgEl, data.error || "Could not load history.", true);
-        return;
-      }
-      showMessage(msgEl, "");
-      historyEventsCache = data.events || [];
-      renderHistoryTable();
-    } catch {
-      showMessage(msgEl, "Cannot reach the server. Try again.", true);
-    }
-  }
-
-  function renderHistoryTable() {
-    const tbody = $("history-tbody");
-    if (!tbody) return;
-    const filter = $("history-filter")?.value || "all";
-    const filtered = historyEventsCache.filter((row) => {
-      if (filter === "all") return true;
-      const isKnown =
-        (row.person_type || "").toLowerCase().includes("known") ||
-        (row.person_type || "").toLowerCase().includes("owner");
-      return filter === "known" ? isKnown : !isKnown;
-    });
-
-    if (!filtered.length) {
-      tbody.innerHTML = '<tr><td colspan="5">No matching events.</td></tr>';
-      return;
-    }
-
-    tbody.innerHTML = filtered
-      .map((row) => {
-        const dateStr = row.created_at ? new Date(row.created_at).toLocaleString() : "-";
-        const videoTime =
-          row.video_time_s != null ? `${Number(row.video_time_s).toFixed(1)}s` : "-";
-        return `<tr>
-          <td>${dateStr}</td>
-          <td>${row.event_time || "-"}</td>
-          <td>${row.person_type || "-"}</td>
-          <td>${row.source || "-"}</td>
-          <td>${videoTime}</td>
-        </tr>`;
-      })
-      .join("");
-  }
-
-  $("history-filter")?.addEventListener("change", renderHistoryTable);
-
-  $("btn-download-history-csv")?.addEventListener("click", () => {
-    const headers = ["created_at", "event_time", "person_type", "source", "video_time_s"];
-    const lines = [headers.join(",")];
-    historyEventsCache.forEach((row) => {
-      lines.push(
-        headers.map((h) => `"${String(row[h] ?? "").replace(/"/g, '""')}"`).join(",")
-      );
-    });
-    const blob = new Blob([lines.join("\n")], { type: "text/csv;charset=utf-8" });
-    const url = URL.createObjectURL(blob);
-    const a = document.createElement("a");
-    a.href = url;
-    a.download = "safetyzone_history.csv";
-    a.click();
-    URL.revokeObjectURL(url);
-  });
-
-  // Guided Tour (#app only)
   function clearTourHighlight() {
     document.querySelectorAll(".tour-highlight").forEach((el) => {
       el.classList.remove("tour-highlight");
@@ -3195,15 +2695,20 @@
     $("tour-title").textContent = step.title;
     $("tour-body").textContent = step.body;
     $("btn-tour-back").disabled = tourIndex === 0;
-    $("btn-tour-next").textContent = tourIndex === TOUR_STEPS.length - 1 ? "Finish" : "Next";
+    $("btn-tour-next").textContent =
+      tourIndex === TOUR_STEPS.length - 1 ? "Finish" : "Next";
   }
 
   function startTour(force) {
-    if (getRouteFromHash() !== "app") return;
     if (!force && currentProfile && currentProfile.tour_done) return;
+    if (!force && !currentSession && localStorage.getItem(TOUR_GUEST_DISMISSED_KEY)) {
+      return;
+    }
     tourIndex = 0;
-    $("tour-backdrop").hidden = false;
-    $("tour-tooltip").hidden = false;
+    const backdrop = $("tour-backdrop");
+    const tooltip = $("tour-tooltip");
+    if (backdrop) backdrop.hidden = false;
+    if (tooltip) tooltip.hidden = false;
     renderTourStep();
   }
 
@@ -3214,13 +2719,22 @@
     if (backdrop) backdrop.hidden = true;
     if (tooltip) tooltip.hidden = true;
     if (markDone) {
-      if (currentSession && supabaseClient) {
-        await supabaseClient
-          .from("profiles")
-          .upsert({ user_id: currentSession.user.id, tour_done: true });
-        if (currentProfile) currentProfile.tour_done = true;
+      const supabase = getSupabaseClient();
+      if (currentSession && supabase) {
+        try {
+          await supabase
+            .from("profiles")
+            .upsert({ user_id: currentSession.user.id, tour_done: true });
+          if (currentProfile) currentProfile.tour_done = true;
+        } catch {
+          // Ignore DB failure when dismissing tour
+        }
       } else {
-        localStorage.setItem(TOUR_GUEST_DISMISSED_KEY, "1");
+        try {
+          localStorage.setItem(TOUR_GUEST_DISMISSED_KEY, "1");
+        } catch {
+          // Ignore storage error
+        }
       }
     }
   }
@@ -3242,7 +2756,42 @@
   $("btn-tour-skip")?.addEventListener("click", () => closeTour(false));
   $("btn-tour-dont-show")?.addEventListener("click", () => closeTour(true));
 
-  window.addEventListener("hashchange", renderRoute);
+  // Protect in-page banner links with the same camera exit guard
+  document.querySelectorAll("#guest-banner a[href], #missing-webhook-banner a[href]").forEach((link) => {
+    link.addEventListener("click", (e) => {
+      e.preventDefault();
+      navigateWithGuard(link.getAttribute("href"));
+    });
+  });
 
-  initSupabase().then(renderRoute);
+  initPage("app").then((ctx) => {
+    if (ctx.redirected) return;
+    currentSession = ctx.session;
+    currentProfile = ctx.profile;
+
+    const guestBanner = $("guest-banner");
+    const btnTestAlert = $("btn-test-alert");
+    if (guestBanner) guestBanner.hidden = !ctx.guest;
+    if (btnTestAlert) btnTestAlert.disabled = ctx.guest || !ctx.loggedIn;
+
+    if (ctx.loggedIn && !ctx.dbReachable) {
+      showMessage($("server-hint"), DB_UNREACHABLE_MSG, true);
+    }
+
+    let replayRequested = false;
+    try {
+      replayRequested = sessionStorage.getItem(TOUR_REPLAY_KEY) === "1";
+      sessionStorage.removeItem(TOUR_REPLAY_KEY);
+    } catch {
+      replayRequested = false;
+    }
+
+    if (replayRequested) {
+      setTimeout(() => startTour(true), 80);
+    } else if (ctx.loggedIn && currentProfile && !currentProfile.tour_done) {
+      setTimeout(() => startTour(false), 80);
+    } else if (ctx.guest && !localStorage.getItem(TOUR_GUEST_DISMISSED_KEY)) {
+      setTimeout(() => startTour(false), 80);
+    }
+  });
 })();

@@ -20,7 +20,7 @@ import numpy as np
 import onnxruntime as ort
 from dotenv import load_dotenv
 from fastapi import FastAPI, File, Form, Header, HTTPException, UploadFile
-from fastapi.responses import JSONResponse
+from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
@@ -30,7 +30,7 @@ logging.getLogger("httpcore").setLevel(logging.WARNING)
 
 from app.face import (
     extract_single_face_embedding,
-    match_face_in_person_box,
+    match_faces_to_person_boxes,
     parse_enrolled_embeddings,
 )
 
@@ -63,6 +63,10 @@ DISCORD_WEBHOOK_PREFIXES = (
     "https://discordapp.com/api/webhooks/",
 )
 HISTORY_LIMIT = 50
+MAX_DETECT_IMAGE_BYTES = 3_500_000
+MAX_NOTIFY_SNAPSHOT_BYTES = 1_000_000
+DB_UNREACHABLE_MSG = "The database is not reachable. Please try again later."
+SUPABASE_UNREACHABLE_STATUSES = {500, 502, 503, 504, 520, 521, 522, 523, 524, 540}
 _notify_timestamps: dict[str, list[float]] = defaultdict(list)
 
 app = FastAPI(title="Safety Zone Alert System")
@@ -261,6 +265,11 @@ async def enroll(file: UploadFile = File(...)) -> JSONResponse:
     image_bytes = await file.read()
     if not image_bytes:
         return JSONResponse(status_code=400, content={"error": "Empty image upload"})
+    if len(image_bytes) > MAX_DETECT_IMAGE_BYTES:
+        return JSONResponse(
+            status_code=413,
+            content={"error": "Image is too large. Send a smaller frame (under 3.5 MB)."},
+        )
 
     np_buffer = np.frombuffer(image_bytes, dtype=np.uint8)
     frame_bgr = cv2.imdecode(np_buffer, cv2.IMREAD_COLOR)
@@ -298,6 +307,11 @@ async def detect(
     image_bytes = await file.read()
     if not image_bytes:
         raise HTTPException(status_code=400, detail="Empty image upload")
+    if len(image_bytes) > MAX_DETECT_IMAGE_BYTES:
+        raise HTTPException(
+            status_code=413,
+            detail="Image is too large. Send a smaller frame (under 3.5 MB).",
+        )
 
     np_buffer = np.frombuffer(image_bytes, dtype=np.uint8)
     frame_bgr = cv2.imdecode(np_buffer, cv2.IMREAD_COLOR)
@@ -310,10 +324,19 @@ async def detect(
     raw_boxes = detect_persons(frame_bgr, conf_threshold=confidence)
     enrolled_embeddings = parse_enrolled_embeddings(embeddings)
 
+    if enrolled_embeddings and raw_boxes:
+        face_results = match_faces_to_person_boxes(
+            frame_bgr,
+            [(x1, y1, x2, y2) for x1, y1, x2, y2, _ in raw_boxes],
+            enrolled_embeddings,
+        )
+    else:
+        face_results = [("no_face", 0.0) for _ in raw_boxes]
+
     boxes_out: list[dict[str, Any]] = []
     alert = False
 
-    for x1, y1, x2, y2, conf in raw_boxes:
+    for idx, (x1, y1, x2, y2, conf) in enumerate(raw_boxes):
         # Bottom-center point approximates where the person is standing
         bottom_x = (x1 + x2) / 2.0
         bottom_y = y2
@@ -331,12 +354,7 @@ async def detect(
         if in_zone:
             alert = True
 
-        if enrolled_embeddings:
-            face_status, similarity = match_face_in_person_box(
-                frame_bgr, (x1, y1, x2, y2), enrolled_embeddings
-            )
-        else:
-            face_status, similarity = "no_face", 0.0
+        face_status, similarity = face_results[idx]
 
         boxes_out.append(
             {
@@ -379,6 +397,14 @@ def _supabase_configured() -> bool:
     return bool(SUPABASE_URL and SUPABASE_SERVICE_ROLE_KEY)
 
 
+def _db_unreachable_response() -> JSONResponse:
+    """Plain 503 JSON error when Supabase is paused or unreachable."""
+    return JSONResponse(
+        status_code=503,
+        content={"ok": False, "error": DB_UNREACHABLE_MSG},
+    )
+
+
 def _service_headers() -> dict[str, str]:
     """Headers for backend Supabase REST calls using apikey only (never Bearer)."""
     return {
@@ -390,7 +416,7 @@ def _service_headers() -> dict[str, str]:
 async def _verify_user(authorization: str | None) -> str:
     """
     Verify the user's Supabase access token by calling /auth/v1/user.
-    Returns the authenticated user's UUID string, or raises HTTPException(401).
+    Returns the authenticated user's UUID string, or raises HTTPException(401/503).
     """
     if not authorization or not authorization.lower().startswith("bearer "):
         raise HTTPException(status_code=401, detail="Not logged in")
@@ -400,7 +426,7 @@ async def _verify_user(authorization: str | None) -> str:
         raise HTTPException(status_code=401, detail="Not logged in")
 
     if not SUPABASE_URL or not (SUPABASE_ANON_KEY or SUPABASE_SERVICE_ROLE_KEY):
-        raise HTTPException(status_code=503, detail="Auth service is not configured")
+        raise HTTPException(status_code=503, detail=DB_UNREACHABLE_MSG)
 
     api_key = SUPABASE_ANON_KEY or SUPABASE_SERVICE_ROLE_KEY
     try:
@@ -413,7 +439,10 @@ async def _verify_user(authorization: str | None) -> str:
                 },
             )
     except httpx.RequestError:
-        raise HTTPException(status_code=503, detail="Could not reach auth service")
+        raise HTTPException(status_code=503, detail=DB_UNREACHABLE_MSG)
+
+    if resp.status_code in SUPABASE_UNREACHABLE_STATUSES:
+        raise HTTPException(status_code=503, detail=DB_UNREACHABLE_MSG)
 
     if resp.status_code != 200:
         raise HTTPException(status_code=401, detail="Invalid or expired session")
@@ -457,10 +486,7 @@ async def get_webhook_status(
     """Return whether the user has a webhook saved and its last 6 characters."""
     user_id = await _verify_user(authorization)
     if not _supabase_configured():
-        return JSONResponse(
-            status_code=503,
-            content={"ok": False, "error": "Database is not configured"},
-        )
+        return _db_unreachable_response()
 
     try:
         async with httpx.AsyncClient(timeout=8.0) as client:
@@ -470,12 +496,11 @@ async def get_webhook_status(
                 headers=_service_headers(),
             )
     except httpx.RequestError:
-        return JSONResponse(
-            status_code=503,
-            content={"ok": False, "error": "Could not reach database"},
-        )
+        return _db_unreachable_response()
 
     if resp.status_code != 200:
+        if resp.status_code in SUPABASE_UNREACHABLE_STATUSES:
+            return _db_unreachable_response()
         return JSONResponse(
             status_code=502,
             content={"ok": False, "error": "Could not read profile"},
@@ -501,10 +526,7 @@ async def save_webhook(
     """Validate and save the user's Discord webhook URL in profiles."""
     user_id = await _verify_user(authorization)
     if not _supabase_configured():
-        return JSONResponse(
-            status_code=503,
-            content={"ok": False, "error": "Database is not configured"},
-        )
+        return _db_unreachable_response()
 
     webhook_url = payload.webhook_url.strip()
     if not webhook_url.startswith(DISCORD_WEBHOOK_PREFIXES):
@@ -527,12 +549,11 @@ async def save_webhook(
                 json={"user_id": user_id, "webhook_url": webhook_url},
             )
     except httpx.RequestError:
-        return JSONResponse(
-            status_code=503,
-            content={"ok": False, "error": "Could not reach database"},
-        )
+        return _db_unreachable_response()
 
     if not (200 <= resp.status_code < 300):
+        if resp.status_code in SUPABASE_UNREACHABLE_STATUSES:
+            return _db_unreachable_response()
         return JSONResponse(
             status_code=502,
             content={"ok": False, "error": "Could not save webhook"},
@@ -555,10 +576,7 @@ async def delete_webhook(
     """Remove the user's saved Discord webhook URL."""
     user_id = await _verify_user(authorization)
     if not _supabase_configured():
-        return JSONResponse(
-            status_code=503,
-            content={"ok": False, "error": "Database is not configured"},
-        )
+        return _db_unreachable_response()
 
     try:
         async with httpx.AsyncClient(timeout=8.0) as client:
@@ -569,12 +587,11 @@ async def delete_webhook(
                 json={"webhook_url": None},
             )
     except httpx.RequestError:
-        return JSONResponse(
-            status_code=503,
-            content={"ok": False, "error": "Could not reach database"},
-        )
+        return _db_unreachable_response()
 
     if not (200 <= resp.status_code < 300):
+        if resp.status_code in SUPABASE_UNREACHABLE_STATUSES:
+            return _db_unreachable_response()
         return JSONResponse(
             status_code=502,
             content={"ok": False, "error": "Could not remove webhook"},
@@ -591,10 +608,7 @@ async def create_event(
     """Save one violation event row (no image) for the authenticated user."""
     user_id = await _verify_user(authorization)
     if not _supabase_configured():
-        return JSONResponse(
-            status_code=503,
-            content={"ok": False, "error": "Database is not configured"},
-        )
+        return _db_unreachable_response()
 
     headers = _service_headers()
     headers["Prefer"] = "return=minimal"
@@ -612,12 +626,11 @@ async def create_event(
                 },
             )
     except httpx.RequestError:
-        return JSONResponse(
-            status_code=503,
-            content={"ok": False, "error": "Could not reach database"},
-        )
+        return _db_unreachable_response()
 
     if not (200 <= resp.status_code < 300):
+        if resp.status_code in SUPABASE_UNREACHABLE_STATUSES:
+            return _db_unreachable_response()
         return JSONResponse(
             status_code=502,
             content={"ok": False, "error": "Could not save event"},
@@ -633,10 +646,7 @@ async def list_events(
     """Return the authenticated user's last 50 violation events."""
     user_id = await _verify_user(authorization)
     if not _supabase_configured():
-        return JSONResponse(
-            status_code=503,
-            content={"ok": False, "error": "Database is not configured"},
-        )
+        return _db_unreachable_response()
 
     try:
         async with httpx.AsyncClient(timeout=8.0) as client:
@@ -651,12 +661,11 @@ async def list_events(
                 headers=_service_headers(),
             )
     except httpx.RequestError:
-        return JSONResponse(
-            status_code=503,
-            content={"ok": False, "error": "Could not reach database"},
-        )
+        return _db_unreachable_response()
 
     if resp.status_code != 200:
+        if resp.status_code in SUPABASE_UNREACHABLE_STATUSES:
+            return _db_unreachable_response()
         return JSONResponse(
             status_code=502,
             content={"ok": False, "error": "Could not load history"},
@@ -691,10 +700,7 @@ async def notify(
         )
 
     if not _supabase_configured():
-        return JSONResponse(
-            status_code=503,
-            content={"ok": False, "error": "Database is not configured"},
-        )
+        return _db_unreachable_response()
 
     try:
         async with httpx.AsyncClient(timeout=8.0) as client:
@@ -707,12 +713,11 @@ async def notify(
                 headers=_service_headers(),
             )
     except httpx.RequestError:
-        return JSONResponse(
-            status_code=503,
-            content={"ok": False, "error": "Could not reach database"},
-        )
+        return _db_unreachable_response()
 
     if prof_resp.status_code != 200:
+        if prof_resp.status_code in SUPABASE_UNREACHABLE_STATUSES:
+            return _db_unreachable_response()
         return JSONResponse(
             status_code=502,
             content={"ok": False, "error": "Could not look up profile"},
@@ -748,6 +753,15 @@ async def notify(
         return JSONResponse(
             status_code=400,
             content={"ok": False, "error": "Empty snapshot upload"},
+        )
+
+    if len(snapshot_bytes) > MAX_NOTIFY_SNAPSHOT_BYTES:
+        return JSONResponse(
+            status_code=413,
+            content={
+                "ok": False,
+                "error": "Snapshot is too large (must be under 1 MB for Discord and free tier limits).",
+            },
         )
 
     filename = snapshot.filename or "snapshot.jpg"
@@ -820,6 +834,36 @@ async def notify(
         },
     )
 
+
+# Clean URL page routes (mirrors Vercel cleanUrls locally)
+CLEAN_PAGES = ("login", "signup", "forgot", "reset", "app", "history", "settings", "help")
+
+
+@app.get("/")
+def serve_index() -> FileResponse:
+    """Serve the welcome page at /."""
+    return FileResponse(PUBLIC_DIR / "index.html")
+
+
+def _register_clean_page_routes() -> None:
+    for page_name in CLEAN_PAGES:
+        file_path = PUBLIC_DIR / f"{page_name}.html"
+
+        def _make_handler(target: Path):
+            def _serve_page() -> FileResponse:
+                return FileResponse(target)
+
+            return _serve_page
+
+        app.add_api_route(
+            f"/{page_name}",
+            _make_handler(file_path),
+            methods=["GET"],
+            include_in_schema=False,
+        )
+
+
+_register_clean_page_routes()
 
 # Serve static frontend files locally when running uvicorn;
 # on Vercel, public/ is served directly from the CDN.

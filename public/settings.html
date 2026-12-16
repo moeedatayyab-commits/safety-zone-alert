@@ -1,0 +1,91 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Settings - Safety Zone Alert System</title>
+  <link rel="stylesheet" href="/style.css">
+</head>
+<body>
+  <header class="page-header">
+    <div class="header-inner">
+      <a href="/app" class="brand-title" id="brand-link">Safety Zone Alert System</a>
+    </div>
+  </header>
+
+  <main class="subpage" id="view-settings">
+    <section class="panel-card">
+      <div class="page-top-bar">
+        <h1 class="section-title">Settings</h1>
+        <a href="/app" class="btn btn-secondary">Back to app</a>
+      </div>
+
+      <div class="guest-notice" id="settings-guest-notice" hidden>
+        <p>Log in to use this. Account settings and Discord webhooks are only available for signed-in accounts.</p>
+        <a href="/login" class="btn btn-primary">Log in</a>
+      </div>
+
+      <div id="settings-auth-content" hidden>
+        <p class="privacy-note">
+          Privacy: face data stays only in this browser (localStorage). Violation snapshots go to your own saved Discord webhook and, if you consented, to the app administrator's Discord channel. Nothing is stored in the database except event text logs.
+        </p>
+
+        <div class="settings-group">
+          <label class="field-label" for="settings-display-name">Display name</label>
+          <div class="inline-row">
+            <input type="text" id="settings-display-name" class="text-input" maxlength="40" placeholder="Your name">
+            <button type="button" class="btn-primary" id="btn-save-name">Save name</button>
+          </div>
+        </div>
+
+        <div class="settings-group">
+          <label class="field-label" for="settings-webhook-url">Discord webhook URL</label>
+          <p class="control-hint" id="webhook-saved-hint">No webhook saved.</p>
+          <div class="inline-row">
+            <input type="password" id="settings-webhook-url" class="text-input" placeholder="https://discord.com/api/webhooks/...">
+            <button type="button" class="btn-primary" id="btn-save-webhook">Save</button>
+            <button type="button" class="btn-secondary" id="btn-settings-test-alert">Send test alert</button>
+            <button type="button" class="btn-secondary" id="btn-remove-webhook">Remove webhook</button>
+          </div>
+          <details class="webhook-help">
+            <summary>How to create a Discord webhook</summary>
+            <ol>
+              <li>Open your Discord server and go to a channel's Edit Channel settings.</li>
+              <li>Open Integrations, then Webhooks, and click New Webhook.</li>
+              <li>Click Copy Webhook URL and paste it above.</li>
+            </ol>
+          </details>
+        </div>
+
+        <div class="settings-group">
+          <h2 class="section-title">Administrator alert copy consent</h2>
+          <p class="control-hint" id="admin-consent-status">
+            Status: Checking...
+          </p>
+          <p class="control-hint">
+            When enabled, alert snapshots from your camera are also sent to the app administrator's Discord channel with your display name.
+          </p>
+          <div class="inline-row">
+            <button type="button" class="btn-secondary" id="btn-withdraw-admin-consent" hidden>Withdraw consent</button>
+            <button type="button" class="btn-secondary" id="btn-grant-admin-consent" hidden>Enable admin copy consent</button>
+          </div>
+        </div>
+
+        <p class="hint-line" id="settings-message" role="status" hidden></p>
+
+        <div class="settings-group danger-zone">
+          <h2 class="section-title">Your data</h2>
+          <div class="inline-row">
+            <button type="button" class="btn-secondary" id="btn-settings-delete-face">Delete my face data</button>
+            <button type="button" class="btn-danger" id="btn-delete-account-data">Delete my account data</button>
+          </div>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2.49.4/dist/umd/supabase.min.js"></script>
+  <script src="/common.js"></script>
+  <script src="/settings.js"></script>
+</body>
+</html>

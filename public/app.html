@@ -1,0 +1,192 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Dashboard - Safety Zone Alert System</title>
+  <link rel="stylesheet" href="/style.css">
+</head>
+<body>
+  <header class="page-header">
+    <div class="header-inner">
+      <a href="/app" class="brand-title" id="brand-link">Safety Zone Alert System</a>
+    </div>
+  </header>
+
+  <main class="layout" id="view-app">
+    <div class="guest-banner" id="guest-banner" hidden>
+      Guest mode: detection, zone drawing, alarm, recording, and CSV downloads work. Discord alerts, saved history, and settings are disabled until you <a href="/login" class="text-link">log in</a>.
+    </div>
+
+    <div class="hint-banner" id="missing-webhook-banner" hidden>
+      Add your Discord webhook in <a href="/settings" class="text-link">Settings</a> to get alerts.
+    </div>
+
+    <section class="monitor-column" aria-label="Video monitor">
+      <div class="status-strip status-prominent" id="status-strip" aria-live="polite">
+        <div class="metric metric-status">
+          <span class="metric-label">Status</span>
+          <span class="status-chip status-safe" id="status-value">SAFE</span>
+        </div>
+        <div class="metric metric-violations">
+          <span class="metric-label">Violations</span>
+          <span class="metric-value-large" id="violation-count">0</span>
+        </div>
+        <div class="metric">
+          <span class="metric-label">Zone</span>
+          <span class="metric-value" id="zone-status">Not set</span>
+        </div>
+      </div>
+
+      <div class="controls-bar" id="tour-step-source">
+        <button type="button" class="btn-primary" id="btn-start-system">Start system</button>
+        <button type="button" class="btn-secondary" id="btn-start-camera">Start camera</button>
+        <button type="button" class="btn-secondary" id="btn-switch-camera">Switch camera</button>
+        <button type="button" class="btn-secondary" id="btn-upload-video">Upload video</button>
+        <input type="file" id="input-video-file" accept="video/*" hidden>
+      </div>
+
+      <div class="controls-bar controls-zone">
+        <button type="button" class="btn-primary" id="btn-close-zone">Close zone</button>
+        <button type="button" class="btn-secondary" id="btn-clear-zone">Clear zone</button>
+        <span class="hint-text" id="zone-hint">Tap on video to mark zone points.</span>
+      </div>
+
+      <div class="controls-bar controls-alerts">
+        <label class="checkbox-label" for="chk-send-alert">
+          <input type="checkbox" id="chk-send-alert" checked>
+          Send alert
+        </label>
+        <label class="checkbox-label" for="chk-auto-download">
+          <input type="checkbox" id="chk-auto-download">
+          Auto-download snapshot
+        </label>
+        <label class="checkbox-label" for="chk-analysis-alerts">
+          <input type="checkbox" id="chk-analysis-alerts">
+          Send alerts during analysis
+        </label>
+        <label class="checkbox-label" for="chk-record-session">
+          <input type="checkbox" id="chk-record-session" checked>
+          Record session video
+        </label>
+        <button type="button" class="btn-secondary" id="btn-test-alert">Send test alert</button>
+      </div>
+      <p class="hint-line hint-amber" id="send-alert-hint" hidden>Send alert is off: Discord will not receive violations.</p>
+
+      <div class="controls-bar controls-confidence">
+        <div class="control-stack">
+          <div class="control-row">
+            <label class="slider-label" for="input-confidence">
+              Detection confidence: <span id="confidence-value">0.50</span>
+            </label>
+            <input type="range" id="input-confidence" min="0.5" max="0.95" step="0.05" value="0.5">
+          </div>
+          <span class="control-hint">Higher values reduce false detections; lower values catch more distant people.</span>
+        </div>
+      </div>
+
+      <div class="controls-bar controls-speed">
+        <div class="control-stack">
+          <div class="control-row">
+            <label class="select-label" for="select-analysis-speed">
+              Analysis speed (uploaded video)
+            </label>
+            <select id="select-analysis-speed" class="select-control">
+              <option value="0.25">Fine (0.25 s)</option>
+              <option value="0.5" selected>Normal (0.5 s)</option>
+              <option value="1">Fast (1 s)</option>
+            </select>
+          </div>
+          <span class="control-hint">Controls how many seconds apart frames are checked in Analyze mode.</span>
+        </div>
+      </div>
+
+      <div class="enroll-panel" id="enroll-panel">
+        <div class="enroll-header">
+          <span class="enroll-title">Authorized person</span>
+          <span class="enroll-badge" id="enroll-badge" hidden>OWNER-001</span>
+        </div>
+        <label class="checkbox-label enroll-consent" for="chk-face-consent">
+          <input type="checkbox" id="chk-face-consent">
+          I consent to saving my face embedding in this browser only (localStorage).
+        </label>
+        <div class="enroll-controls">
+          <input type="text" id="input-owner-name" class="text-input" placeholder="Your name (e.g. Alex)" maxlength="32">
+          <button type="button" class="btn-primary" id="btn-enroll-face" disabled>Enroll my face</button>
+          <button type="button" class="btn-secondary" id="btn-delete-face" hidden>Delete my face data</button>
+        </div>
+        <p class="hint-line" id="enroll-status" hidden></p>
+      </div>
+
+      <div class="viewport" id="viewport">
+        <video id="video" playsinline webkit-playsinline muted preload="auto"></video>
+        <canvas id="overlay"></canvas>
+        <div class="viewport-placeholder" id="viewport-placeholder">No video source active</div>
+      </div>
+
+      <p class="hint-line" id="camera-hint" hidden></p>
+      <p class="hint-line" id="server-hint" hidden></p>
+      <p class="hint-line" id="analysis-progress" hidden></p>
+      <p class="hint-line" id="recording-status" hidden></p>
+      <div class="recording-actions">
+        <button type="button" class="btn-secondary" id="btn-download-recording" hidden>Download session video</button>
+      </div>
+
+      <div class="debug-line" id="debug-line">
+        Zone: open (0 points) | System: off | People: 0 | In zone: 0 | Last alert flag: false | Last API ms: 0
+      </div>
+
+      <pre class="analysis-summary" id="analysis-summary" hidden></pre>
+      <div class="analysis-actions">
+        <button type="button" class="btn-secondary" id="btn-download-summary" hidden>Download summary CSV</button>
+      </div>
+    </section>
+
+    <section class="log-column" aria-label="Event log">
+      <div class="log-header">
+        <h2 class="section-title">Last events</h2>
+        <div class="log-actions">
+          <button type="button" class="btn-secondary" id="btn-download-csv">Download CSV</button>
+          <button type="button" class="btn-secondary" id="btn-clear-log">Clear log</button>
+        </div>
+      </div>
+
+      <div class="event-list" id="event-list">
+        <p class="empty-log" id="empty-log">No events yet. Start the system and walk into the zone.</p>
+      </div>
+
+      <div class="tips-panel">
+        <h3 class="section-title">Tips for best results</h3>
+        <ul>
+          <li>Stand 2 to 4 meters away from the camera.</li>
+          <li>Keep your full body visible so your feet are detected.</li>
+          <li>Use good, even lighting without strong backlight.</li>
+          <li>Draw the danger zone on the floor where feet will step.</li>
+        </ul>
+      </div>
+    </section>
+  </main>
+
+  <!-- GUIDED TOUR OVERLAY (/app only) -->
+  <div class="tour-backdrop" id="tour-backdrop" hidden></div>
+  <div class="tour-tooltip" id="tour-tooltip" role="dialog" aria-modal="true" aria-labelledby="tour-title" hidden>
+    <div class="tour-header">
+      <span class="tour-badge" id="tour-step-badge">Step 1 of 8</span>
+      <button type="button" class="tour-skip btn-secondary" id="btn-tour-skip">Skip</button>
+    </div>
+    <h3 class="tour-title" id="tour-title">Welcome</h3>
+    <p class="tour-body" id="tour-body"></p>
+    <div class="tour-footer">
+      <button type="button" class="btn-secondary" id="btn-tour-dont-show">Don't show again</button>
+      <div class="tour-nav">
+        <button type="button" class="btn-secondary" id="btn-tour-back">Back</button>
+        <button type="button" class="btn-primary" id="btn-tour-next">Next</button>
+      </div>
+    </div>
+  </div>
+
+  <script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2.49.4/dist/umd/supabase.min.js"></script>
+  <script src="/common.js"></script>
+  <script src="/app.js"></script>
+</body>
+</html>

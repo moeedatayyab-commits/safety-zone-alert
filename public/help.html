@@ -1,0 +1,47 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Help - Safety Zone Alert System</title>
+  <link rel="stylesheet" href="/style.css">
+</head>
+<body>
+  <header class="page-header">
+    <div class="header-inner">
+      <a href="/app" class="brand-title" id="brand-link">Safety Zone Alert System</a>
+    </div>
+  </header>
+
+  <main class="subpage" id="view-help">
+    <section class="panel-card">
+      <div class="page-top-bar">
+        <h1 class="section-title">Help</h1>
+        <a href="/app" class="btn btn-secondary">Back to app</a>
+      </div>
+
+      <p class="auth-desc">
+        Need a quick walkthrough of how to set up your camera, draw a danger zone, and send Discord alerts?
+      </p>
+
+      <div class="inline-row">
+        <button type="button" class="btn-primary" id="btn-replay-tour">Replay tour</button>
+      </div>
+
+      <div class="settings-group">
+        <h2 class="section-title">Quick steps</h2>
+        <ol class="help-list">
+          <li>Open Dashboard and click <strong>Start camera</strong> or <strong>Upload video</strong>.</li>
+          <li>Tap at least 3 points on the floor area of the video, then click <strong>Close zone</strong>.</li>
+          <li>Optionally enroll your face so the system marks you as safe.</li>
+          <li>Click <strong>Start system</strong> to monitor violations and record events.</li>
+        </ol>
+      </div>
+    </section>
+  </main>
+
+  <script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2.49.4/dist/umd/supabase.min.js"></script>
+  <script src="/common.js"></script>
+  <script src="/help.js"></script>
+</body>
+</html>
