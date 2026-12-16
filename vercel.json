@@ -3,7 +3,7 @@
   "cleanUrls": true,
   "functions": {
     "app/main.py": {
-      "includeFiles": "models/**"
+      "includeFiles": "{public,models}/**"
     }
   }
 }
