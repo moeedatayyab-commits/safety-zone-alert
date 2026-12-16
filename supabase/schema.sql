@@ -7,8 +7,11 @@ create table if not exists public.profiles (
   display_name text,
   webhook_url text,
   tour_done boolean not null default false,
+  admin_copy_consent boolean not null default false,
   created_at timestamptz not null default now()
 );
+
+alter table public.profiles add column if not exists admin_copy_consent boolean default false;
 
 alter table public.profiles enable row level security;
 

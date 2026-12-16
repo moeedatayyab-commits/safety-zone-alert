@@ -1308,7 +1308,7 @@
       return {
         ok: false,
         retryable: false,
-        statusText: "disabled in guest mode (log in to send Discord alerts)",
+        statusText: "disabled in guest mode",
       };
     }
 
@@ -1326,29 +1326,58 @@
         signal: controller.signal,
       });
 
-      if (response.ok) {
-        return { ok: true, retryable: false, statusText: `sent at ${formatTime24(new Date())}` };
-      }
-
-      let detail = response.statusText || "error";
+      let payload = null;
       try {
-        const payload = await response.json();
-        if (payload && payload.error) {
-          detail = payload.error;
-        }
+        payload = await response.json();
       } catch {
         // Ignore JSON parse error
       }
+
+      if (response.ok) {
+        if (payload && payload.has_user_webhook === false && window.__szShowMissingWebhookOnce) {
+          window.__szShowMissingWebhookOnce();
+        }
+        const adminSuffix =
+          payload && payload.admin_copy === "sent" ? " (+ admin copy)" : "";
+        const userPart =
+          payload && payload.has_user_webhook === false
+            ? "no user webhook"
+            : `sent at ${formatTime24(new Date())}`;
+        return {
+          ok: true,
+          retryable: false,
+          statusText: `${userPart}${adminSuffix}`,
+        };
+      }
+
+      const detail = (payload && payload.error) || response.statusText || "Error";
+      if (
+        response.status === 400 &&
+        ((payload && payload.code === "no_webhook") ||
+          detail.toLowerCase().includes("no discord webhook"))
+      ) {
+        if (window.__szShowMissingWebhookOnce) {
+          window.__szShowMissingWebhookOnce();
+        }
+        return {
+          ok: false,
+          retryable: false,
+          statusText: "no webhook saved (add in Settings)",
+        };
+      }
+
       return {
         ok: false,
         retryable: response.status >= 500,
-        statusText: `FAILED (${response.status}: ${detail})`,
+        statusText: `FAILED (HTTP ${response.status}: ${detail})`,
       };
     } catch (err) {
-      if (err && err.name === "AbortError") {
-        return { ok: false, retryable: true, statusText: "FAILED (timeout)" };
+      const errName = (err && err.name) || "NetworkError";
+      const errMsg = (err && err.message) || "Request failed";
+      if (errName === "AbortError") {
+        return { ok: false, retryable: true, statusText: `FAILED (AbortError: ${errMsg})` };
       }
-      return { ok: false, retryable: true, statusText: "FAILED (network error)" };
+      return { ok: false, retryable: true, statusText: `FAILED (${errName}: ${errMsg})` };
     } finally {
       clearTimeout(timeoutId);
     }
@@ -1454,6 +1483,15 @@
     }
     saveEvents(events);
     renderEvents();
+
+    if (window.__szSaveEvent) {
+      window.__szSaveEvent({
+        event_time: timeLabel,
+        person_type: entry.personType,
+        source: sourceType || "camera",
+        video_time_s: videoTime,
+      });
+    }
 
     // Audio and tactile alerts in separate try/catch blocks
     if (systemRunning) {
@@ -1602,6 +1640,15 @@
     violationTotal = 0;
     saveEvents(events);
     renderEvents();
+
+    if (window.__szSaveEvent) {
+      window.__szSaveEvent({
+        event_time: timeLabel,
+        person_type: entry.personType,
+        source: sourceType || "camera",
+        video_time_s: videoTime,
+      });
+    }
   }
 
   function escapeCsvCell(value) {
@@ -2310,9 +2357,12 @@
   // Named constants for auth, routing, and guided tour
   const OWNER_STORAGE_KEY = "safetyzone_owner_profile_v1";
   const TOUR_GUEST_DISMISSED_KEY = "safetyzone_tour_guest_done_v1";
-  const VALID_ROUTES = ["login", "signup", "app", "settings", "history", "help"];
+  const MIN_RESET_PASSWORD_LENGTH = 8;
+  const AUTH_ROUTES = ["welcome", "login", "signup", "forgot", "reset"];
+  const APP_ROUTES = ["app", "history", "settings", "help"];
+  const ALL_ROUTES = [...AUTH_ROUTES, ...APP_ROUTES];
 
-  // Guided tour steps (8 steps)
+  // Guided tour steps (8 steps, runs on #app only)
   const TOUR_STEPS = [
     {
       selector: "#view-app",
@@ -2361,14 +2411,39 @@
   let currentSession = null;
   let currentProfile = null;
   let isGuestMode = false;
+  let recoveryMode = false;
   let historyEventsCache = [];
   let tourIndex = 0;
+  let missingWebhookNotified = false;
 
-  // Expose access token getter for /api/notify
+  // Expose helpers for the main monitor module
   window.__szGetAccessToken = () =>
     currentSession && currentSession.access_token ? currentSession.access_token : null;
 
-  // DOM helpers
+  window.__szSaveEvent = async (eventPayload) => {
+    const token = window.__szGetAccessToken();
+    if (!token) return;
+    try {
+      await fetch("/api/events", {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: `Bearer ${token}`,
+        },
+        body: JSON.stringify(eventPayload),
+      });
+    } catch {
+      // Do not interrupt monitoring if event save fails
+    }
+  };
+
+  window.__szShowMissingWebhookOnce = () => {
+    if (missingWebhookNotified) return;
+    missingWebhookNotified = true;
+    const banner = document.getElementById("missing-webhook-banner");
+    if (banner) banner.hidden = false;
+  };
+
   const $ = (id) => document.getElementById(id);
 
   function showMessage(el, text, isError = false) {
@@ -2378,22 +2453,42 @@
     el.classList.toggle("hint-error", Boolean(isError));
   }
 
+  function hasAccessToApp() {
+    return Boolean((currentSession && currentSession.user) || isGuestMode);
+  }
+
   function getRouteFromHash() {
     const raw = (window.location.hash || "").replace(/^#\/?/, "").trim().toLowerCase();
-    return VALID_ROUTES.includes(raw) ? raw : "";
+    return ALL_ROUTES.includes(raw) ? raw : "";
   }
 
   function navigate(route) {
-    window.location.hash = `#${route}`;
+    if (window.location.hash !== `#${route}`) {
+      window.location.hash = `#${route}`;
+    } else {
+      renderRoute();
+    }
   }
 
-  function updateHeaderUI() {
+  function updateHeaderAndNav(activeRoute) {
+    const headerNav = $("header-nav");
+    const mobileNav = $("mobile-bottom-nav");
+    const brandLink = $("brand-link");
     const userNameEl = $("header-user-name");
     const logoutBtn = $("btn-logout");
-    const navHistory = $("btn-nav-history");
-    const navSettings = $("btn-nav-settings");
     const guestBanner = $("guest-banner");
     const btnTestAlert = $("btn-test-alert");
+
+    const inAppArea = APP_ROUTES.includes(activeRoute);
+    if (headerNav) headerNav.hidden = !inAppArea;
+    if (mobileNav) mobileNav.hidden = !inAppArea;
+    if (brandLink) brandLink.setAttribute("href", hasAccessToApp() ? "#app" : "#welcome");
+
+    // Highlight active route button in both desktop header and phone bottom nav
+    document.querySelectorAll("[data-route]").forEach((btn) => {
+      const isMatch = btn.getAttribute("data-route") === activeRoute;
+      btn.classList.toggle("is-active-nav", isMatch);
+    });
 
     if (currentSession && currentSession.user) {
       const displayName =
@@ -2401,16 +2496,12 @@
         currentSession.user.email ||
         "Account";
       if (userNameEl) userNameEl.textContent = displayName;
-      if (logoutBtn) logoutBtn.textContent = "Log out";
-      if (navHistory) navHistory.disabled = false;
-      if (navSettings) navSettings.disabled = false;
+      if (logoutBtn) logoutBtn.textContent = "Logout";
       if (guestBanner) guestBanner.hidden = true;
       if (btnTestAlert) btnTestAlert.disabled = false;
     } else {
       if (userNameEl) userNameEl.textContent = isGuestMode ? "Guest" : "Not signed in";
       if (logoutBtn) logoutBtn.textContent = "Log in";
-      if (navHistory) navHistory.disabled = true;
-      if (navSettings) navSettings.disabled = true;
       if (guestBanner) guestBanner.hidden = !isGuestMode;
       if (btnTestAlert) btnTestAlert.disabled = isGuestMode;
     }
@@ -2418,33 +2509,50 @@
 
   function renderRoute() {
     let route = getRouteFromHash();
-    if (!route) {
-      route = currentSession || isGuestMode ? "app" : "login";
-    }
-    if (route === "help") {
-      route = currentSession || isGuestMode ? "app" : "login";
-      setTimeout(() => startTour(true), 50);
-    }
-    if ((route === "settings" || route === "history") && !currentSession) {
-      route = "login";
+
+    if (recoveryMode) {
+      route = "reset";
+    } else if (!route) {
+      route = hasAccessToApp() ? "app" : "welcome";
     }
 
-    const views = ["login", "signup", "app", "settings", "history"];
-    views.forEach((name) => {
+    // Protect app/history/settings/help unless logged in or guest
+    if (APP_ROUTES.includes(route) && !hasAccessToApp()) {
+      route = "welcome";
+      if (window.location.hash !== "#welcome") {
+        window.location.hash = "#welcome";
+        return;
+      }
+    }
+
+    // Close guided tour if navigating away from #app
+    if (route !== "app") {
+      closeTour(false);
+    }
+
+    // Show exactly ONE page at a time; hide all others without stopping camera/detection
+    ALL_ROUTES.forEach((name) => {
       const el = $(`view-${name}`);
       if (el) el.hidden = name !== route;
     });
 
-    updateHeaderUI();
+    updateHeaderAndNav(route);
 
-    if (route === "settings" && currentSession) {
+    if (route === "settings") {
       loadSettingsView();
-    } else if (route === "history" && currentSession) {
+    } else if (route === "history") {
       loadHistoryView();
     }
   }
 
+  function hasRecoveryParamsInUrl() {
+    const search = window.location.search || "";
+    const hash = window.location.hash || "";
+    return search.includes("type=recovery") || hash.includes("type=recovery");
+  }
+
   async function initSupabase() {
+    const hadRecoveryParams = hasRecoveryParamsInUrl();
     try {
       const resp = await fetch("/api/config");
       if (!resp.ok) return;
@@ -2452,15 +2560,18 @@
       if (!cfg.supabaseUrl || !cfg.supabaseAnonKey || !window.supabase) {
         return;
       }
+
       supabaseClient = window.supabase.createClient(cfg.supabaseUrl, cfg.supabaseAnonKey);
-      const { data } = await supabaseClient.auth.getSession();
-      currentSession = data ? data.session : null;
 
-      if (currentSession) {
-        await loadProfile();
-      }
+      // Listen for auth events BEFORE touching the hash so Supabase reads recovery tokens
+      supabaseClient.auth.onAuthStateChange(async (event, session) => {
+        if (event === "PASSWORD_RECOVERY" || (hadRecoveryParams && session)) {
+          recoveryMode = true;
+          currentSession = session;
+          navigate("reset");
+          return;
+        }
 
-      supabaseClient.auth.onAuthStateChange(async (_event, session) => {
         currentSession = session;
         if (session) {
           isGuestMode = false;
@@ -2470,8 +2581,31 @@
         }
         renderRoute();
       });
-    } catch {
-      // App still works in guest mode if Supabase is unreachable
+
+      const { data, error } = await supabaseClient.auth.getSession();
+      if (hadRecoveryParams && (error || !data || !data.session)) {
+        recoveryMode = true;
+        navigate("reset");
+        showMessage(
+          $("reset-message"),
+          "This password reset link is invalid or has expired. Request a new one.",
+          true
+        );
+        return;
+      }
+
+      currentSession = data ? data.session : null;
+      if (hadRecoveryParams && currentSession) {
+        recoveryMode = true;
+        navigate("reset");
+        return;
+      }
+
+      if (currentSession) {
+        await loadProfile();
+      }
+    } catch (err) {
+      console.error("Supabase initialization error:", err);
     }
   }
 
@@ -2480,100 +2614,135 @@
     try {
       const { data } = await supabaseClient
         .from("profiles")
-        .select("user_id, display_name, tour_done")
+        .select("user_id, display_name, tour_done, admin_copy_consent")
         .eq("user_id", currentSession.user.id)
         .maybeSingle();
 
       if (data) {
         currentProfile = data;
       } else {
+        const meta = currentSession.user.user_metadata || {};
         const defaultName =
-          (currentSession.user.user_metadata && currentSession.user.user_metadata.display_name) ||
-          currentSession.user.email?.split("@")[0] ||
-          "User";
+          meta.display_name || currentSession.user.email?.split("@")[0] || "User";
+        const adminConsent = Boolean(meta.admin_copy_consent);
         await supabaseClient.from("profiles").upsert({
           user_id: currentSession.user.id,
           display_name: defaultName,
           tour_done: false,
+          admin_copy_consent: adminConsent,
         });
-        currentProfile = { user_id: currentSession.user.id, display_name: defaultName, tour_done: false };
+        currentProfile = {
+          user_id: currentSession.user.id,
+          display_name: defaultName,
+          tour_done: false,
+          admin_copy_consent: adminConsent,
+        };
       }
 
       if (currentProfile && !currentProfile.tour_done && getRouteFromHash() === "app") {
         startTour(false);
       }
-    } catch {
-      // Ignore profile load errors so app stays usable
+    } catch (err) {
+      console.error("Profile load error:", err);
     }
   }
 
-  // Auth form handlers
+  // Format Supabase auth errors into short plain messages
+  function formatAuthError(error) {
+    if (!error) return "Authentication failed. Try again.";
+    console.error("Auth error:", error);
+    const msg = String(error.message || "").toLowerCase();
+    if (msg.includes("invalid login credentials")) {
+      return "Wrong email or password.";
+    }
+    if (msg.includes("email not confirmed")) {
+      return "Please confirm your email first, then log in.";
+    }
+    if (
+      msg.includes("failed to fetch") ||
+      msg.includes("networkerror") ||
+      msg.includes("network")
+    ) {
+      return "Cannot reach the server. Try again.";
+    }
+    return error.message || "Authentication failed. Try again.";
+  }
+
+  // Login form
   const formLogin = $("form-login");
   if (formLogin) {
     formLogin.addEventListener("submit", async (e) => {
       e.preventDefault();
       const msgEl = $("login-message");
       if (!supabaseClient) {
-        showMessage(msgEl, "Auth service is not configured. You can continue as guest.", true);
+        showMessage(msgEl, "Cannot reach the server. Try again.", true);
         return;
       }
-      const email = $("login-email").value.trim();
+      const email = $("login-email").value.trim().toLowerCase();
       const password = $("login-password").value;
+      if (!email || !password) {
+        showMessage(msgEl, "Enter your email and password.", true);
+        return;
+      }
+
       showMessage(msgEl, "Logging in...");
-      const { data, error } = await supabaseClient.auth.signInWithPassword({ email, password });
-      if (error) {
-        showMessage(msgEl, error.message || "Login failed.", true);
-        return;
-      }
-      currentSession = data.session;
-      isGuestMode = false;
-      await loadProfile();
-      showMessage(msgEl, "");
-      navigate("app");
-    });
-  }
-
-  const btnForgot = $("btn-forgot-password");
-  if (btnForgot) {
-    btnForgot.addEventListener("click", async () => {
-      const msgEl = $("login-message");
-      if (!supabaseClient) {
-        showMessage(msgEl, "Auth service is not configured.", true);
-        return;
-      }
-      const email = $("login-email").value.trim();
-      if (!email) {
-        showMessage(msgEl, "Enter your email address first.", true);
-        return;
-      }
-      const { error } = await supabaseClient.auth.resetPasswordForEmail(email, {
-        redirectTo: `${window.location.origin}/#login`,
-      });
-      if (error) {
-        showMessage(msgEl, error.message || "Could not send reset email.", true);
-      } else {
-        showMessage(msgEl, "Password reset email sent. Check your inbox.");
+      try {
+        const { data, error } = await supabaseClient.auth.signInWithPassword({
+          email,
+          password,
+        });
+        if (error) {
+          showMessage(msgEl, formatAuthError(error), true);
+          return;
+        }
+        currentSession = data.session;
+        isGuestMode = false;
+        missingWebhookNotified = false;
+        await loadProfile();
+        showMessage(msgEl, "");
+        navigate("app");
+      } catch (err) {
+        console.error("Login exception:", err);
+        showMessage(msgEl, "Cannot reach the server. Try again.", true);
       }
     });
   }
 
+  // Sign up form
   const formSignup = $("form-signup");
   if (formSignup) {
     formSignup.addEventListener("submit", async (e) => {
       e.preventDefault();
       const msgEl = $("signup-message");
       if (!supabaseClient) {
-        showMessage(msgEl, "Auth service is not configured.", true);
+        showMessage(msgEl, "Cannot reach the server. Try again.", true);
         return;
       }
       const name = $("signup-name").value.trim();
-      const email = $("signup-email").value.trim();
+      const email = $("signup-email").value.trim().toLowerCase();
       const password = $("signup-password").value;
       const repeat = $("signup-password-repeat").value;
       const consent = $("chk-signup-consent").checked;
+      const adminCopyConsent = Boolean($("chk-admin-copy-consent")?.checked);
 
+      if (!name || !email) {
+        showMessage(msgEl, "Enter your name and email.", true);
+        return;
+      }
       if (!consent) {
         showMessage(msgEl, "Please accept the camera and face data consent.", true);
+        return;
+      }
+      if (!adminCopyConsent) {
+        showMessage(
+          msgEl,
+          "Please tick the administrator Discord copy agreement to create an account.",
+          true
+        );
+        return;
+      }
+      if (password.length < 6) {
+        showMessage(msgEl, "Password must be at least 6 characters.", true);
         return;
       }
       if (password !== repeat) {
@@ -2582,70 +2751,200 @@
       }
 
       showMessage(msgEl, "Creating account...");
-      const { data, error } = await supabaseClient.auth.signUp({
-        email,
-        password,
-        options: { data: { display_name: name } },
-      });
-      if (error) {
-        showMessage(msgEl, error.message || "Sign up failed.", true);
+      try {
+        const { data, error } = await supabaseClient.auth.signUp({
+          email,
+          password,
+          options: {
+            data: {
+              display_name: name,
+              admin_copy_consent: adminCopyConsent,
+            },
+          },
+        });
+        if (error) {
+          showMessage(msgEl, formatAuthError(error), true);
+          return;
+        }
+        if (data && data.session) {
+          currentSession = data.session;
+          isGuestMode = false;
+          await loadProfile();
+          showMessage(msgEl, "");
+          navigate("app");
+        } else {
+          if ($("login-email")) $("login-email").value = email;
+          showMessage($("login-message"), "Account created. Please log in.");
+          navigate("login");
+        }
+      } catch (err) {
+        console.error("Sign up exception:", err);
+        showMessage(msgEl, "Cannot reach the server. Try again.", true);
+      }
+    });
+  }
+
+  // Forgot password form (#forgot)
+  const formForgot = $("form-forgot");
+  if (formForgot) {
+    formForgot.addEventListener("submit", async (e) => {
+      e.preventDefault();
+      const msgEl = $("forgot-message");
+      if (!supabaseClient) {
+        showMessage(msgEl, "Cannot reach the server. Try again.", true);
         return;
       }
-      if (data.session) {
-        currentSession = data.session;
-        isGuestMode = false;
-        await loadProfile();
-        navigate("app");
-      } else {
-        showMessage(msgEl, "Account created. Check your email to confirm, then log in.");
+      const email = $("forgot-email").value.trim().toLowerCase();
+      if (!email) {
+        showMessage(msgEl, "Enter your email address.", true);
+        return;
+      }
+      showMessage(msgEl, "Sending reset email...");
+      try {
+        const { error } = await supabaseClient.auth.resetPasswordForEmail(email, {
+          redirectTo: `${window.location.origin}/`,
+        });
+        if (error) {
+          showMessage(msgEl, formatAuthError(error), true);
+        } else {
+          showMessage(msgEl, "Reset link sent. Check your email inbox.");
+        }
+      } catch (err) {
+        console.error("Forgot password exception:", err);
+        showMessage(msgEl, "Cannot reach the server. Try again.", true);
       }
     });
   }
 
-  const btnGuest = $("btn-continue-guest");
-  if (btnGuest) {
-    btnGuest.addEventListener("click", () => {
-      isGuestMode = true;
-      navigate("app");
-      if (!localStorage.getItem(TOUR_GUEST_DISMISSED_KEY)) {
-        setTimeout(() => startTour(false), 80);
+  // Reset password form (#reset)
+  const formReset = $("form-reset");
+  if (formReset) {
+    formReset.addEventListener("submit", async (e) => {
+      e.preventDefault();
+      const msgEl = $("reset-message");
+      if (!supabaseClient) {
+        showMessage(msgEl, "Cannot reach the server. Try again.", true);
+        return;
+      }
+      if (!currentSession) {
+        showMessage(
+          msgEl,
+          "This reset link is invalid or expired. Request a new one.",
+          true
+        );
+        return;
+      }
+      const newPassword = $("reset-password").value;
+      const repeatPassword = $("reset-password-repeat").value;
+      if (newPassword.length < MIN_RESET_PASSWORD_LENGTH) {
+        showMessage(
+          msgEl,
+          `Password must be at least ${MIN_RESET_PASSWORD_LENGTH} characters.`,
+          true
+        );
+        return;
+      }
+      if (newPassword !== repeatPassword) {
+        showMessage(msgEl, "Passwords do not match.", true);
+        return;
+      }
+
+      showMessage(msgEl, "Updating password...");
+      try {
+        const { error } = await supabaseClient.auth.updateUser({ password: newPassword });
+        if (error) {
+          showMessage(
+            msgEl,
+            error.message || "Could not update password. The link may have expired.",
+            true
+          );
+          return;
+        }
+        recoveryMode = false;
+        await supabaseClient.auth.signOut();
+        currentSession = null;
+        currentProfile = null;
+        if (window.history && window.history.replaceState) {
+          window.history.replaceState(null, "", `${window.location.pathname}#login`);
+        }
+        showMessage($("login-message"), "Password changed. Please log in.");
+        renderRoute();
+      } catch (err) {
+        console.error("Password reset exception:", err);
+        showMessage(msgEl, "Cannot reach the server. Try again.", true);
       }
     });
   }
 
-  // Header navigation
-  $("btn-nav-app")?.addEventListener("click", () => {
-    if (!currentSession && !isGuestMode) isGuestMode = true;
+  // Guest button
+  $("btn-continue-guest")?.addEventListener("click", () => {
+    isGuestMode = true;
     navigate("app");
-  });
-  $("btn-nav-history")?.addEventListener("click", () => navigate("history"));
-  $("btn-nav-settings")?.addEventListener("click", () => navigate("settings"));
-  $("btn-nav-help")?.addEventListener("click", () => {
-    if (getRouteFromHash() !== "app") {
-      if (!currentSession && !isGuestMode) isGuestMode = true;
-      navigate("app");
+    if (!localStorage.getItem(TOUR_GUEST_DISMISSED_KEY)) {
+      setTimeout(() => startTour(false), 80);
     }
+  });
+
+  // Navigation buttons (desktop header + mobile bottom bar + Back to app)
+  document.querySelectorAll("[data-route]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const targetRoute = btn.getAttribute("data-route");
+      if (targetRoute) navigate(targetRoute);
+    });
+  });
+
+  document.querySelectorAll(".btn-back-app").forEach((btn) => {
+    btn.addEventListener("click", () => navigate("app"));
+  });
+
+  $("btn-replay-tour")?.addEventListener("click", () => {
+    navigate("app");
     setTimeout(() => startTour(true), 80);
   });
+
   $("btn-logout")?.addEventListener("click", async () => {
     if (currentSession && supabaseClient) {
       await supabaseClient.auth.signOut();
       currentSession = null;
       currentProfile = null;
       isGuestMode = false;
-      navigate("login");
+      navigate("welcome");
     } else {
+      isGuestMode = false;
       navigate("login");
     }
   });
 
   // Settings view
+  function updateConsentUI() {
+    const statusEl = $("admin-consent-status");
+    const btnWithdraw = $("btn-withdraw-admin-consent");
+    const btnGrant = $("btn-grant-admin-consent");
+    const enabled = Boolean(currentProfile && currentProfile.admin_copy_consent);
+    if (statusEl) {
+      statusEl.textContent = enabled
+        ? "Status: Enabled (alert snapshots are also sent to the administrator's Discord channel)."
+        : "Status: Withdrawn (administrator copy is stopped).";
+    }
+    if (btnWithdraw) btnWithdraw.hidden = !enabled;
+    if (btnGrant) btnGrant.hidden = enabled;
+  }
+
   async function loadSettingsView() {
+    const guestNotice = $("settings-guest-notice");
+    const authContent = $("settings-auth-content");
+    const loggedIn = Boolean(currentSession && currentSession.user);
+    if (guestNotice) guestNotice.hidden = loggedIn;
+    if (authContent) authContent.hidden = !loggedIn;
+    if (!loggedIn) return;
+
     const msgEl = $("settings-message");
     showMessage(msgEl, "");
     if ($("settings-display-name") && currentProfile) {
       $("settings-display-name").value = currentProfile.display_name || "";
     }
+    updateConsentUI();
+
     const token = window.__szGetAccessToken();
     if (!token) return;
     try {
@@ -2675,7 +2974,7 @@
       showMessage(msgEl, "Could not save display name.", true);
     } else {
       if (currentProfile) currentProfile.display_name = name;
-      updateHeaderUI();
+      updateHeaderAndNav(getRouteFromHash() || "settings");
       showMessage(msgEl, "Display name saved.");
     }
   });
@@ -2701,9 +3000,12 @@
       }
       $("settings-webhook-url").value = "";
       $("webhook-saved-hint").textContent = `Saved webhook ending in ...${data.webhook_last6}`;
+      missingWebhookNotified = false;
+      const banner = $("missing-webhook-banner");
+      if (banner) banner.hidden = true;
       showMessage(msgEl, "Discord webhook saved.");
     } catch {
-      showMessage(msgEl, "Could not reach server.", true);
+      showMessage(msgEl, "Cannot reach the server. Try again.", true);
     }
   });
 
@@ -2723,7 +3025,7 @@
       $("webhook-saved-hint").textContent = "No webhook saved.";
       showMessage(msgEl, "Webhook removed.");
     } catch {
-      showMessage(msgEl, "Could not reach server.", true);
+      showMessage(msgEl, "Cannot reach the server. Try again.", true);
     }
   });
 
@@ -2732,6 +3034,29 @@
     if (btn) btn.click();
     showMessage($("settings-message"), "Test alert triggered. Check your Discord channel.");
   });
+
+  async function setAdminCopyConsent(value) {
+    const msgEl = $("settings-message");
+    if (!supabaseClient || !currentSession) return;
+    const { error } = await supabaseClient
+      .from("profiles")
+      .upsert({ user_id: currentSession.user.id, admin_copy_consent: value });
+    if (error) {
+      showMessage(msgEl, "Could not update consent setting.", true);
+      return;
+    }
+    if (currentProfile) currentProfile.admin_copy_consent = value;
+    updateConsentUI();
+    showMessage(
+      msgEl,
+      value
+        ? "Administrator alert copy consent enabled."
+        : "Consent withdrawn. Administrator copies are stopped immediately."
+    );
+  }
+
+  $("btn-withdraw-admin-consent")?.addEventListener("click", () => setAdminCopyConsent(false));
+  $("btn-grant-admin-consent")?.addEventListener("click", () => setAdminCopyConsent(true));
 
   $("btn-settings-delete-face")?.addEventListener("click", () => {
     localStorage.removeItem(OWNER_STORAGE_KEY);
@@ -2758,6 +3083,13 @@
 
   // History view
   async function loadHistoryView() {
+    const guestNotice = $("history-guest-notice");
+    const authContent = $("history-auth-content");
+    const loggedIn = Boolean(currentSession && currentSession.user);
+    if (guestNotice) guestNotice.hidden = loggedIn;
+    if (authContent) authContent.hidden = !loggedIn;
+    if (!loggedIn) return;
+
     const msgEl = $("history-message");
     const token = window.__szGetAccessToken();
     if (!token) return;
@@ -2770,10 +3102,11 @@
         showMessage(msgEl, data.error || "Could not load history.", true);
         return;
       }
+      showMessage(msgEl, "");
       historyEventsCache = data.events || [];
       renderHistoryTable();
     } catch {
-      showMessage(msgEl, "Could not reach server.", true);
+      showMessage(msgEl, "Cannot reach the server. Try again.", true);
     }
   }
 
@@ -2783,7 +3116,8 @@
     const filter = $("history-filter")?.value || "all";
     const filtered = historyEventsCache.filter((row) => {
       if (filter === "all") return true;
-      const isKnown = (row.person_type || "").toLowerCase().includes("known") ||
+      const isKnown =
+        (row.person_type || "").toLowerCase().includes("known") ||
         (row.person_type || "").toLowerCase().includes("owner");
       return filter === "known" ? isKnown : !isKnown;
     });
@@ -2796,7 +3130,8 @@
     tbody.innerHTML = filtered
       .map((row) => {
         const dateStr = row.created_at ? new Date(row.created_at).toLocaleString() : "-";
-        const videoTime = row.video_time_s != null ? `${Number(row.video_time_s).toFixed(1)}s` : "-";
+        const videoTime =
+          row.video_time_s != null ? `${Number(row.video_time_s).toFixed(1)}s` : "-";
         return `<tr>
           <td>${dateStr}</td>
           <td>${row.event_time || "-"}</td>
@@ -2815,9 +3150,7 @@
     const lines = [headers.join(",")];
     historyEventsCache.forEach((row) => {
       lines.push(
-        headers
-          .map((h) => `"${String(row[h] ?? "").replace(/"/g, '""')}"`)
-          .join(",")
+        headers.map((h) => `"${String(row[h] ?? "").replace(/"/g, '""')}"`).join(",")
       );
     });
     const blob = new Blob([lines.join("\n")], { type: "text/csv;charset=utf-8" });
@@ -2829,7 +3162,7 @@
     URL.revokeObjectURL(url);
   });
 
-  // Guided Tour
+  // Guided Tour (#app only)
   function clearTourHighlight() {
     document.querySelectorAll(".tour-highlight").forEach((el) => {
       el.classList.remove("tour-highlight");
@@ -2866,6 +3199,7 @@
   }
 
   function startTour(force) {
+    if (getRouteFromHash() !== "app") return;
     if (!force && currentProfile && currentProfile.tour_done) return;
     tourIndex = 0;
     $("tour-backdrop").hidden = false;
@@ -2875,8 +3209,10 @@
 
   async function closeTour(markDone) {
     clearTourHighlight();
-    $("tour-backdrop").hidden = true;
-    $("tour-tooltip").hidden = true;
+    const backdrop = $("tour-backdrop");
+    const tooltip = $("tour-tooltip");
+    if (backdrop) backdrop.hidden = true;
+    if (tooltip) tooltip.hidden = true;
     if (markDone) {
       if (currentSession && supabaseClient) {
         await supabaseClient
